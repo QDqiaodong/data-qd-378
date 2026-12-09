@@ -17,9 +17,14 @@ MAX_PIPELINE = 1024
 MAX_SLOTS = 64
 MAX_CAPTURE_PENDING = 8 * MAX_FRAME
 MAX_ARCHIVE_BYTES = 12 * 1024 * 1024
+MAX_DELIVERIES = 8
+MAX_DELIVERY_ID = (1 << 63) - 1
 _ARCHIVE_VERSION = 1
 _SLOT_MAGIC = b'SLOT1'
 _SEAL_MAGIC = b'SEAL1'
+_DELIVERY_MAGIC = b'DLV1'
+_DELIVERY_HEADER = struct.Struct('<QQIII')
+_DELIVERY_FIXED_SIZE = len(_DELIVERY_MAGIC) + _DELIVERY_HEADER.size
 
 
 class Unavailable(ValueError):
@@ -296,6 +301,18 @@ class Budget:
         with self.lock:
             return len(self.waiters)
 
+    def restore_inflight(self, size):
+        """Restore delivery occupancy while reopening a durable archive."""
+        with self.lock:
+            self.inflight += size
+
+    def reserve_delivery(self, size):
+        """Reserve a whole sample for a new resumable delivery."""
+        with self.lock:
+            if self.inflight + size > self.limit:
+                raise Unavailable('byte budget exhausted')
+            self.inflight += size
+
     def reload(self):
         revision, limit = profile(self.path)
         with self.cond:
@@ -364,6 +381,226 @@ class Budget:
                 index += 1
 
 
+class Delivery:
+    """One immutable sample owned by a caller-allocated delivery id."""
+
+    __slots__ = ('delivery_id', 'revision', 'slot', 'ack', 'payload')
+
+    def __init__(self, delivery_id, revision, slot, ack, payload):
+        self.delivery_id = delivery_id
+        self.revision = revision
+        self.slot = slot
+        self.ack = ack
+        self.payload = payload
+
+
+class DeliveryManager:
+    """Durable, resumable sample deliveries shared with the byte budget.
+
+    Each active delivery has one compact file containing its immutable bytes
+    and its last durably acknowledged offset.  The file is replaced atomically
+    when progress advances.  A completed delivery is removed, and a record
+    found fully acknowledged during recovery is reclaimed without occupying
+    the budget.
+    """
+
+    def __init__(self, archive, budget):
+        self.archive = archive
+        self.dir = archive.dir
+        self.budget = budget
+        self.lock = Lock()
+        self.deliveries = {}
+        self._remove_stale_temps()
+        self._recover()
+
+    def _path(self, delivery_id):
+        return self.dir / f'delivery-{delivery_id}'
+
+    def _fsync_dir(self):
+        try:
+            dir_fd = os.open(self.dir, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            os.close(dir_fd)
+
+    def _remove_stale_temps(self):
+        for entry in self.dir.iterdir():
+            if entry.is_file() and entry.name.startswith('.tmp-'):
+                try:
+                    entry.unlink()
+                except OSError:
+                    pass
+
+    def _encode(self, delivery):
+        header = _DELIVERY_HEADER.pack(
+            delivery.delivery_id, delivery.revision, delivery.slot,
+            delivery.ack, len(delivery.payload))
+        return _DELIVERY_MAGIC + header + delivery.payload
+
+    def _decode(self, path, expected_id):
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None
+        if (len(raw) < _DELIVERY_FIXED_SIZE
+                or not raw.startswith(_DELIVERY_MAGIC)):
+            return None
+        (delivery_id, revision, slot, ack, size) = _DELIVERY_HEADER.unpack_from(
+            raw, len(_DELIVERY_MAGIC))
+        if delivery_id != expected_id:
+            return None
+        if (not 1 <= delivery_id <= MAX_DELIVERY_ID
+                or revision < 1 or not 1 <= slot <= MAX_SLOTS
+                or not 1 <= size <= MAX_FRAME
+                or not 0 <= ack <= size
+                or len(raw) != _DELIVERY_FIXED_SIZE + size):
+            return None
+        return Delivery(delivery_id, revision, slot, ack,
+                        raw[_DELIVERY_FIXED_SIZE:])
+
+    def _write_atomic(self, delivery):
+        name = f'delivery-{delivery.delivery_id}'
+        fd, temp = tempfile.mkstemp(prefix='.tmp-delivery-', dir=self.dir)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(self._encode(delivery))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, self._path(delivery.delivery_id))
+            self._fsync_dir()
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    def _delete(self, delivery_id):
+        try:
+            self._path(delivery_id).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # Recovery reclaims a complete record if deletion is impossible.
+            pass
+        self._fsync_dir()
+
+    def _recover(self):
+        for entry in sorted(self.dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or not entry.name.startswith('delivery-'):
+                continue
+            try:
+                delivery_id = int(entry.name[len('delivery-'):])
+            except ValueError:
+                continue
+            if not 1 <= delivery_id <= MAX_DELIVERY_ID:
+                continue
+            delivery = self._decode(entry, delivery_id)
+            if delivery is None:
+                continue
+            if delivery.ack >= len(delivery.payload):
+                self._delete(delivery_id)
+                continue
+            self.deliveries[delivery_id] = delivery
+            self.budget.restore_inflight(
+                len(delivery.payload) - delivery.ack)
+
+    @staticmethod
+    def header(delivery):
+        return {
+            'delivery': delivery.delivery_id,
+            'revision': delivery.revision,
+            'size': len(delivery.payload),
+            'offset': delivery.ack,
+        }
+
+    def checkout(self, delivery_id, slot, revision):
+        with self.lock:
+            current = self.deliveries.get(delivery_id)
+            if current is not None:
+                # An existing id is immutable in its slot/revision identity.
+                # Its stored bytes and progress remain available even after the
+                # source seal is dropped or the budget limit is lowered.
+                if current.slot != slot or current.revision != revision:
+                    raise ValueError('delivery conflict')
+                return self.header(current)
+
+            # This is a first claim for a new D.  The required failure order is
+            # matching seal, active-delivery count, then available budget.
+            archive = self.archive
+            if not archive.has_seal(revision):
+                raise ValueError('no such seal')
+            if not 1 <= slot <= archive.slots:
+                raise ValueError('frame size must be 1–32768 '
+                                 'or a status/reload request')
+            size, payload = archive.sample(slot - 1, revision)
+
+            if len(self.deliveries) >= MAX_DELIVERIES:
+                raise ValueError('delivery full')
+
+            # Check the budget before creating any durable or in-memory slot.
+            self.budget.reserve_delivery(size)
+            delivery = Delivery(delivery_id, revision, slot, 0, bytes(payload))
+            try:
+                self._write_atomic(delivery)
+            except BaseException:
+                self.budget.release(size)
+                raise
+            self.deliveries[delivery_id] = delivery
+            return self.header(delivery)
+
+    def resume(self, delivery_id, limit):
+        with self.lock:
+            delivery = self.deliveries.get(delivery_id)
+            if delivery is None:
+                raise ValueError('no such delivery')
+            start = delivery.ack
+            total = len(delivery.payload)
+            count = min(limit, total - start)
+            if count < 0:
+                count = 0
+            chunk = bytes(delivery.payload[start:start + count])
+            header = {
+                'delivery': delivery_id,
+                'revision': delivery.revision,
+                'offset': start,
+                'size': count,
+            }
+        return header, chunk
+
+    def acknowledge(self, delivery_id, offset):
+        with self.lock:
+            delivery = self.deliveries.get(delivery_id)
+            if delivery is None:
+                raise ValueError('no such delivery')
+            total = len(delivery.payload)
+            if type(offset) is not int or offset < 0 or offset > total:
+                raise ValueError('invalid offset')
+
+            current_offset = delivery.ack
+            if offset <= current_offset:
+                return {'delivery': delivery_id, 'offset': current_offset}
+
+            # Persist the new cumulative position before exposing or releasing
+            # the corresponding budget reservation.
+            updated = Delivery(delivery_id, delivery.revision, delivery.slot,
+                               offset, delivery.payload)
+            self._write_atomic(updated)
+            delivery.ack = offset
+            self.budget.release(offset - current_offset)
+
+            if offset == total:
+                del self.deliveries[delivery_id]
+                self._delete(delivery_id)
+
+            return {'delivery': delivery_id, 'offset': offset}
+
+
 def _archive_limit(server):
     return server.archive.slots if server.archive is not None else 0
 
@@ -376,6 +613,9 @@ class Gateway(ThreadingTCPServer):
         self.hold = hold
         self.archive = (Archive(archive, archive_slots)
                         if archive is not None else None)
+        self.deliveries = (
+            DeliveryManager(self.archive, self.budget)
+            if self.archive is not None else None)
         self.slots = BoundedSemaphore(16)
         super().__init__(('127.0.0.1', port), Session)
 
@@ -558,6 +798,30 @@ class Session(StreamRequestHandler):
             return
         self.send(result)
 
+    def _delivery_manager(self):
+        self._require_archive()
+        manager = self.server.deliveries
+        if manager is None:
+            raise ValueError('archive not configured')
+        return manager
+
+    def _checkout_delivery(self, request):
+        manager = self._delivery_manager()
+        self.send(manager.checkout(
+            request['checkout'], request['sample'], request['revision']))
+
+    def _resume_delivery(self, request):
+        manager = self._delivery_manager()
+        header, payload = manager.resume(request['resume'], request['size'])
+        self.send(header)
+        self.wfile.write(payload)
+        self.wfile.flush()
+
+    def _ack_delivery(self, request):
+        manager = self._delivery_manager()
+        self.send(manager.acknowledge(
+            request['ack_delivery'], request['offset']))
+
     def _dispatch(self, request):
         store = self.server.budget
         if (type(request) is dict and request == {'status': True}
@@ -603,6 +867,14 @@ class Session(StreamRequestHandler):
                 and request['seal'] >= 1):
             self._require_archive().seal(request['seal'])
             self.send({'sealed': request['seal']})
+        elif (type(request) is dict and 'checkout' in request
+                and set(request) == {'checkout', 'sample', 'revision'}
+                and type(request['checkout']) is int
+                and 1 <= request['checkout'] <= MAX_DELIVERY_ID
+                and type(request['sample']) is int
+                and type(request['revision']) is int
+                and request['revision'] >= 1):
+            self._checkout_delivery(request)
         elif (type(request) is dict and 'sample' in request
                 and set(request) == {'sample', 'revision'}
                 and type(request['sample']) is int
@@ -621,6 +893,19 @@ class Session(StreamRequestHandler):
             self.send({'size': size, 'revision': request['revision']})
             self.wfile.write(payload)
             self.wfile.flush()
+        elif (type(request) is dict
+                and set(request) == {'resume', 'size'}
+                and type(request['resume']) is int
+                and 1 <= request['resume'] <= MAX_DELIVERY_ID
+                and type(request['size']) is int
+                and 1 <= request['size'] <= MAX_FRAME):
+            self._resume_delivery(request)
+        elif (type(request) is dict
+                and set(request) == {'ack_delivery', 'offset'}
+                and type(request['ack_delivery']) is int
+                and 1 <= request['ack_delivery'] <= MAX_DELIVERY_ID
+                and type(request['offset']) is int):
+            self._ack_delivery(request)
         elif (type(request) is dict and 'drop_seal' in request
                 and set(request) == {'drop_seal'}
                 and type(request['drop_seal']) is int
