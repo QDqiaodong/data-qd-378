@@ -8,10 +8,19 @@ from pathlib import Path
 import secrets
 import shutil
 from queue import Queue
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 import struct
 import tempfile
-from threading import BoundedSemaphore, Condition, Lock, Thread
+import threading
+import time
+import traceback
+from threading import BoundedSemaphore, Condition, Event, Lock, Thread
+from types import SimpleNamespace
 
 MAX_FRAME = 32768
 MAX_LINE = 512
@@ -67,7 +76,8 @@ class Archive:
     archives, so K=64 full-size slots use about 8 MiB plus metadata.
     """
 
-    def __init__(self, directory, slots=None, seal_media=None):
+    def __init__(self, directory, slots=None, seal_media=None,
+                 cleanup_stale=True):
         if slots is not None and (
                 type(slots) is not int or not 1 <= slots <= MAX_SLOTS):
             raise ValueError('archive slots must be 1–64')
@@ -86,7 +96,8 @@ class Archive:
         self.seal_revision = None
         self.seal_samples = None
         self.media = None
-        self._remove_stale_temps()
+        if cleanup_stale:
+            self._remove_stale_temps()
         self._load_meta(slots)
         self.samples = [None] * self.slots
         self._load_slots()
@@ -997,13 +1008,14 @@ class DeliveryManager:
     the budget.
     """
 
-    def __init__(self, archive, budget):
+    def __init__(self, archive, budget, cleanup_stale=True):
         self.archive = archive
         self.dir = archive.dir
         self.budget = budget
         self.lock = Lock()
         self.deliveries = {}
-        self._remove_stale_temps()
+        if cleanup_stale:
+            self._remove_stale_temps()
         self._recover()
 
     def _path(self, delivery_id):
@@ -1245,11 +1257,12 @@ class CorrectionStore:
     their slot.
     """
 
-    def __init__(self, archive):
+    def __init__(self, archive, cleanup_stale=True):
         self.archive = archive
         self.directory = archive.dir / _CORRECTION_DIR
         self.current = None
-        self._remove_stale_temps()
+        if cleanup_stale:
+            self._remove_stale_temps()
         self._recover()
 
     # -- durable file helpers ------------------------------------------------
@@ -1746,25 +1759,69 @@ def _archive_limit(server):
     return server.archive.slots if server.archive is not None else 0
 
 
+def _build_services(path, archive=None, archive_slots=None, seal_media=None,
+                    cleanup_stale=True):
+    """Construct the budget plus durable archive services for one worker."""
+    budget = Budget(path)
+    archive_obj = (Archive(archive, archive_slots, seal_media=seal_media,
+                           cleanup_stale=cleanup_stale)
+                   if archive is not None else None)
+    corrections = (CorrectionStore(archive_obj, cleanup_stale=cleanup_stale)
+                   if archive_obj is not None else None)
+    if archive_obj is not None:
+        archive_obj.correction_store = corrections
+    deliveries = (DeliveryManager(archive_obj, budget,
+                                   cleanup_stale=cleanup_stale)
+                  if archive_obj is not None else None)
+    return SimpleNamespace(budget=budget, archive=archive_obj,
+                           corrections=corrections, deliveries=deliveries)
+
+
 class Gateway(ThreadingTCPServer):
     daemon_threads = True
+    allow_reuse_address = True
 
     def __init__(self, path, port=0, hold=None, archive=None, archive_slots=None,
-                 seal_media=None):
-        self.budget = Budget(path)
+                 seal_media=None, listen_fd=None, services=None, rolling=None):
+        if services is None:
+            services = _build_services(
+                path, archive, archive_slots, seal_media)
+        self.budget = services.budget
         self.hold = hold
-        self.archive = (Archive(archive, archive_slots, seal_media=seal_media)
-                        if archive is not None else None)
-        self.corrections = (
-            CorrectionStore(self.archive)
-            if self.archive is not None else None)
-        if self.archive is not None:
-            self.archive.correction_store = self.corrections
-        self.deliveries = (
-            DeliveryManager(self.archive, self.budget)
-            if self.archive is not None else None)
+        self.archive = services.archive
+        self.corrections = services.corrections
+        self.deliveries = services.deliveries
+        self.rolling = rolling
+        self.sessions = set()
+        self.sessions_lock = Lock()
         self.slots = BoundedSemaphore(16)
-        super().__init__(('127.0.0.1', port), Session)
+        if rolling is not None:
+            rolling.server = self
+        if listen_fd is not None:
+            # Adopt a listening socket created by the rolling supervisor and
+            # previously handed over from the retiring worker.  The socket is
+            # already bound and listening, so skip bind(); calling listen()
+            # again only refreshes the backlog.
+            socketserver.BaseServer.__init__(
+                self, ('127.0.0.1', port), Session)
+            self.address_family = socket.AF_INET
+            self.socket = socket.socket(fileno=listen_fd)
+            self.server_address = self.socket.getsockname()
+            self.socket.listen(self.request_queue_size)
+        else:
+            super().__init__(('127.0.0.1', port), Session)
+
+    def register_session(self, session):
+        with self.sessions_lock:
+            self.sessions.add(session)
+
+    def unregister_session(self, session):
+        with self.sessions_lock:
+            self.sessions.discard(session)
+
+    def snapshot_sessions(self):
+        with self.sessions_lock:
+            return list(self.sessions)
 
     def process_request(self, request, address):
         if not self.slots.acquire(blocking=False):
@@ -1795,10 +1852,14 @@ class Session(StreamRequestHandler):
         super().setup()
         self._commands = Queue()
         self._guard = Lock()
+        self._state_lock = Lock()
         self._pipeline_bytes = 0
         self._queued_body_bytes = 0
         self._active_wait = None
         self._write_closed = False
+        self._pending_body = None
+        self._resume_pending = None
+        self.server.register_session(self)
 
     def send(self, value):
         self.wfile.write(json.dumps(value).encode() + b'\n')
@@ -1810,6 +1871,7 @@ class Session(StreamRequestHandler):
         try:
             self._read_requests()
         finally:
+            self.server.unregister_session(self)
             with self._guard:
                 self._write_closed = True
                 token = self._active_wait
@@ -1820,6 +1882,11 @@ class Session(StreamRequestHandler):
             worker.join(10)
 
     def _read_requests(self):
+        if self._resume_pending is not None:
+            pending = self._resume_pending
+            self._resume_pending = None
+            if not self._resume_pending_body(pending):
+                return
         while True:
             try:
                 raw = self.rfile.readline(MAX_LINE + 1)
@@ -1835,7 +1902,8 @@ class Session(StreamRequestHandler):
                 continue
             body = None
             if self._capture_header(request) is not None:
-                body = self._read_body(request['size'])
+                body = self._read_tracked_body('capture', request,
+                                               request['size'], len(raw))
                 if body is None:
                     # An incomplete sample body leaves the slot untouched.
                     return
@@ -1851,6 +1919,61 @@ class Session(StreamRequestHandler):
                     return
             elif not self._enqueue(('request', request, len(raw))):
                 return
+
+    def _resume_pending_body(self, pending):
+        """Continue a capture/correction body transferred at a worker switch."""
+        kind = pending['kind']
+        request = pending['request']
+        size = request['size']
+        data = bytearray(base64.b64decode(pending['prefix_b64']))
+        state = {'kind': kind, 'request': request, 'data': data}
+        with self._state_lock:
+            self._pending_body = state
+        try:
+            while len(data) < size:
+                try:
+                    chunk = self.rfile.read1(size - len(data))
+                except OSError:
+                    return False
+                if not chunk:
+                    return False
+                with self._state_lock:
+                    data.extend(chunk)
+            body = bytes(data)
+        finally:
+            with self._state_lock:
+                if self._pending_body is state:
+                    self._pending_body = None
+        line_len = pending.get('line_len') or (
+            len(json.dumps(request).encode('utf-8')) + 1)
+        return self._enqueue((kind, (request, body), line_len))
+
+    def _read_tracked_body(self, kind, request, size, line_len):
+        """Read exactly size body bytes incrementally, recording progress.
+
+        ``read1`` returns chunks as they arrive instead of blocking until the
+        whole declared length is available, so a worker switch can snapshot the
+        prefix already received and transfer it with the connection.
+        """
+        state = {'kind': kind, 'request': request, 'data': bytearray(),
+                 'line_len': line_len}
+        with self._state_lock:
+            self._pending_body = state
+        try:
+            while len(state['data']) < size:
+                try:
+                    chunk = self.rfile.read1(size - len(state['data']))
+                except OSError:
+                    return None
+                if not chunk:
+                    return None
+                with self._state_lock:
+                    state['data'].extend(chunk)
+            return bytes(state['data'])
+        finally:
+            with self._state_lock:
+                if self._pending_body is state:
+                    self._pending_body = None
 
     def _capture_header(self, request):
         # The sample body has to be consumed whenever the declared length is
@@ -1927,42 +2050,95 @@ class Session(StreamRequestHandler):
         self._commands.put(item)
         return True
 
+    # -- rolling worker handoff ---------------------------------------------
+
+    def handoff_snapshot(self, encode_item):
+        """Capture everything needed to continue this session in another PID."""
+        with self._guard:
+            pipeline = self._pipeline_bytes
+            queued_body = self._queued_body_bytes
+            write_closed = self._write_closed
+        with self._commands.mutex:
+            queued = [encode_item(item)
+                      for item in list(self._commands.queue)
+                      if item is not _EOF]
+        pending = None
+        with self._state_lock:
+            state = self._pending_body
+            if state is not None:
+                pending = {
+                    'kind': state['kind'],
+                    'request': state['request'],
+                    'line_len': state.get('line_len'),
+                    'prefix_b64': base64.b64encode(
+                        bytes(state['data'])).decode('ascii'),
+                }
+        return {'pipeline': pipeline, 'queued_body': queued_body,
+                'write_closed': write_closed, 'pending': pending,
+                'items': queued}
+
+    def apply_handoff_snapshot(self, snapshot, decode_item):
+        with self._guard:
+            self._pipeline_bytes = snapshot.get('pipeline', 0)
+            self._queued_body_bytes = snapshot.get('queued_body', 0)
+            self._write_closed = snapshot.get('write_closed', False)
+        for encoded in snapshot.get('items', ()):
+            self._commands.put(decode_item(encoded))
+        pending = snapshot.get('pending')
+        if pending:
+            self._resume_pending = pending
+
     def _serve(self):
+        rolling = getattr(self.server, 'rolling', None)
+        gate = rolling.gate if rolling is not None else None
         while True:
             item = self._commands.get()
             if item is _EOF:
                 return
-            kind, payload, size = item
-            body_bytes = len(payload[1]) if kind in ('capture', 'correction') else 0
-            with self._guard:
-                self._pipeline_bytes -= size
-                self._queued_body_bytes -= body_bytes
-                closed = self._write_closed
-            if closed:
-                # Write side is gone: discard every command not yet processed.
-                return
-            if kind == 'error':
-                try:
-                    self.send({'error': payload})
-                except OSError:
+            if gate is not None:
+                admitted = gate.admit()
+                if not admitted:
+                    # A switch is handing this connection to the new worker.
+                    # Return the unprocessed item to the queue; the adopted
+                    # session replays every queued item in order.
+                    with self._commands.mutex:
+                        self._commands.queue.appendleft(item)
                     return
-                continue
             try:
-                if kind == 'capture':
-                    self._handle_capture(*payload)
-                elif kind == 'correction':
-                    self._handle_correction(*payload)
-                else:
-                    self._dispatch(payload)
-            except WaitCancelled:
-                return
-            except (ValueError, RecursionError) as exc:
+                kind, payload, size = item
+                body_bytes = len(payload[1]) if kind in ('capture', 'correction') else 0
+                with self._guard:
+                    self._pipeline_bytes -= size
+                    self._queued_body_bytes -= body_bytes
+                    closed = self._write_closed
+                if closed:
+                    # Write side is gone: discard every command not yet processed.
+                    return
+                if kind == 'error':
+                    try:
+                        self.send({'error': payload})
+                    except OSError:
+                        return
+                    continue
                 try:
-                    self.send({'error': str(exc)})
+                    if kind == 'capture':
+                        self._handle_capture(*payload)
+                    elif kind == 'correction':
+                        self._handle_correction(*payload)
+                    else:
+                        self._dispatch(payload)
+                except WaitCancelled:
+                    return
+                except (ValueError, RecursionError) as exc:
+                    try:
+                        self.send({'error': str(exc)})
+                    except OSError:
+                        return
                 except OSError:
                     return
-            except OSError:
-                return
+            finally:
+                if gate is not None:
+                    gate.leave()
 
     def _require_archive(self):
         if self.server.archive is None:
@@ -2057,6 +2233,24 @@ class Session(StreamRequestHandler):
             state = store.state()
             state['waiting'] = store.waiting_count()
             self.send(state)
+        elif (type(request) is dict and request == {'worker_status': True}
+                and type(request['worker_status']) is bool
+                and self.server.rolling is not None):
+            self.send(self.server.rolling.status())
+        elif (type(request) is dict and request == {'prepare_worker': True}
+                and type(request['prepare_worker']) is bool
+                and self.server.rolling is not None):
+            self.send(self.server.rolling.prepare())
+        elif (type(request) is dict
+                and set(request) == {'activate_worker'}
+                and type(request['activate_worker']) is int
+                and self.server.rolling is not None):
+            result = self.server.rolling.activate(request['activate_worker'])
+            self.send(result)
+            # The new worker has already adopted every connection and is
+            # serving; the success reply is in the kernel send buffer, so the
+            # retiring process can exit immediately to meet the switch bound.
+            os._exit(0)
         elif (type(request) is dict and request == {'reload': True}
                 and type(request['reload']) is bool):
             try:
@@ -2229,6 +2423,663 @@ class Session(StreamRequestHandler):
         self.wfile.flush()
 
 
+# ---------------------------------------------------------------------------
+# Rolling worker replacement
+#
+# With --rolling-workers the launched process is a small supervisor that owns
+# the public listening socket and spawns real worker processes.  The active
+# worker runs the unchanged Gateway/Session protocol.  A prepared candidate is
+# a second worker that has opened the same archive but serves no connection.
+# At activation the retiring worker passes the listening socket and every
+# established client socket (plus per-connection protocol state for a capture
+# stuck mid-body) to the candidate over an SCM_RIGHTS handoff channel; the
+# candidate reloads durable state from disk at the switch point, adopts the
+# connections, and the old worker exits.  Client TCP connections therefore stay
+# on the same port and survive the process replacement.
+# ---------------------------------------------------------------------------
+
+def _handoff_recvn(sock, size):
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError('rolling handoff channel closed')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def handoff_send(sock, meta, fds=()):
+    body = json.dumps(meta, separators=(',', ':')).encode('utf-8')
+    frame = struct.pack('>I', len(body)) + body
+    if fds:
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                       b''.join(struct.pack('i', int(fd)) for fd in fds))]
+        sock.sendmsg([frame], ancillary)
+    else:
+        sock.sendall(frame)
+
+
+def handoff_recv(sock):
+    """Receive one framed JSON message and any passed file descriptors."""
+    msg, ancillary, _flags, _addr = sock.recvmsg(
+        4, socket.CMSG_SPACE(16 * struct.calcsize('i')))
+    fds = []
+    for level, typ, data in ancillary:
+        if level == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+            count = len(data) // struct.calcsize('i')
+            fds.extend(struct.unpack('i' * count, data))
+    if len(msg) < 4:
+        msg += _handoff_recvn(sock, 4 - len(msg))
+    (length,) = struct.unpack('>I', msg)
+    raw = _handoff_recvn(sock, length)
+    return json.loads(raw.decode('utf-8')), fds
+
+
+def encode_queue_item(item):
+    kind, payload, line_bytes = item
+    if kind == 'request':
+        return {'k': 'request', 'line': line_bytes, 'request': payload}
+    if kind == 'error':
+        return {'k': 'error', 'line': line_bytes, 'error': payload}
+    request, body = payload
+    return {'k': kind, 'line': line_bytes, 'request': request,
+            'body_b64': base64.b64encode(bytes(body)).decode('ascii')}
+
+
+def decode_queue_item(encoded):
+    kind = encoded['k']
+    line_bytes = encoded.get('line', 0)
+    if kind == 'request':
+        return ('request', encoded['request'], line_bytes)
+    if kind == 'error':
+        return ('error', encoded['error'], line_bytes)
+    body = base64.b64decode(encoded['body_b64'])
+    return (kind, (encoded['request'], body), line_bytes)
+
+
+class RollingGate:
+    """Admission barrier making a switch one ordered point in request flow."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._cond = Condition(self._lock)
+        self.closing = False
+        self.inflight = 0
+
+    def admit(self):
+        with self._lock:
+            if self.closing:
+                return False
+            self.inflight += 1
+            return True
+
+    def leave(self):
+        with self._cond:
+            self.inflight -= 1
+            self._cond.notify_all()
+
+    def begin_close(self):
+        # The switcher itself counts as one in-flight dispatch, so drain until
+        # only it remains.  The bound keeps the advertised two-second exit
+        # budget even if some unrelated request is slow.
+        with self._cond:
+            self.closing = True
+            deadline = time.monotonic() + 2.0
+            while self.inflight > 1 and time.monotonic() < deadline:
+                self._cond.wait(timeout=0.1)
+
+    def abort_close(self):
+        with self._cond:
+            self.closing = False
+            self._cond.notify_all()
+
+
+class ControlLink:
+    """Newline-JSON control connection from a worker to the supervisor."""
+
+    def __init__(self, path, on_notification=None):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(str(path))
+        self._write_lock = Lock()
+        self._waiters = {}
+        self._waiters_lock = Lock()
+        self._next_id = 0
+        self.on_notification = on_notification
+        Thread(target=self._reader, daemon=True).start()
+
+    def send_raw(self, message):
+        data = (json.dumps(message, separators=(',', ':')) + '\n').encode(
+            'utf-8')
+        with self._write_lock:
+            self.sock.sendall(data)
+
+    def call(self, message, timeout=20.0):
+        with self._waiters_lock:
+            self._next_id += 1
+            mid = self._next_id
+            event = Event()
+            box = {}
+            self._waiters[mid] = (event, box)
+        outgoing = dict(message)
+        outgoing['id'] = mid
+        self.send_raw(outgoing)
+        if not event.wait(timeout):
+            with self._waiters_lock:
+                self._waiters.pop(mid, None)
+            raise TimeoutError('rolling control response timeout')
+        return box['message']
+
+    def _reader(self):
+        stream = self.sock.makefile('rb')
+        try:
+            for raw in stream:
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                mid = message.get('id')
+                waiter = None
+                if type(mid) is int:
+                    with self._waiters_lock:
+                        waiter = self._waiters.pop(mid, None)
+                if waiter is not None:
+                    event, box = waiter
+                    box['message'] = message
+                    event.set()
+                elif self.on_notification is not None:
+                    try:
+                        self.on_notification(message)
+                    except Exception:
+                        _roll_debug('control notification raised',
+                                    traceback.format_exc())
+        except OSError:
+            _roll_debug('control reader OSError', traceback.format_exc())
+
+
+class WorkerCoordinator:
+    """Rolling control protocol as seen by the active worker's sessions."""
+
+    def __init__(self, control, pid):
+        self.control = control
+        self.pid = pid
+        self.gate = RollingGate()
+        self._lock = Lock()
+        self.candidate_pid = None
+        self.server = None
+
+    def status(self):
+        return {'active': self.pid, 'candidate': self.candidate_pid}
+
+    def _candidate_alive_ready(self, pid):
+        try:
+            reply = self.control.call(
+                {'t': 'candidate_check', 'pid': pid}, timeout=5)
+        except (OSError, TimeoutError, ValueError):
+            return False
+        return bool(reply.get('alive')) and bool(reply.get('ready'))
+
+    def prepare(self):
+        with self._lock:
+            if self.candidate_pid is not None:
+                if self._candidate_alive_ready(self.candidate_pid):
+                    raise ValueError('candidate busy')
+                # The previous candidate exited and can be replaced.
+                self.candidate_pid = None
+            try:
+                reply = self.control.call({'t': 'prepare'}, timeout=30)
+            except (OSError, TimeoutError):
+                raise ValueError('candidate unavailable')
+            if not reply.get('ok'):
+                raise ValueError('candidate unavailable')
+            q = reply.get('pid')
+            if type(q) is not int or not self._candidate_alive_ready(q):
+                raise ValueError('candidate unavailable')
+            self.candidate_pid = q
+            return {'prepared': q}
+
+    def activate(self, q):
+        with self._lock:
+            if type(q) is not int or q <= 0 or q != self.candidate_pid:
+                raise ValueError('candidate unavailable')
+            if not self._candidate_alive_ready(q):
+                self.candidate_pid = None
+                raise ValueError('candidate unavailable')
+            server = self.server
+            self.gate.begin_close()
+            try:
+                self._handoff(server, q)
+            except BaseException:
+                # The candidate could not take over; the old worker stays in
+                # service and the caller receives candidate unavailable.
+                self.gate.abort_close()
+                raise ValueError('candidate unavailable')
+            self.candidate_pid = None
+            return {'active': q}
+
+    def _handoff(self, server, qpid):
+        runtime_dir = getattr(self.control, 'runtime_dir', None)
+        if runtime_dir is None:
+            raise RuntimeError('rolling runtime directory unknown')
+        path = Path(runtime_dir) / (
+            f'handoff-{self.pid}-{secrets.token_hex(6)}.sock')
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(path))
+            listener.listen(1)
+            listener.settimeout(10)
+            relayed = self.control.call(
+                {'t': 'relay_takeover', 'candidate_pid': qpid,
+                 'handoff_path': str(path)}, timeout=5)
+            if not relayed.get('ok'):
+                raise RuntimeError('supervisor refused takeover relay')
+            hc, _peer = listener.accept()
+            hc.settimeout(10)
+            try:
+                sessions = server.snapshot_sessions()
+                for index, session in enumerate(sessions):
+                    snapshot = session.handoff_snapshot(encode_queue_item)
+                    handoff_send(
+                        hc, {'h': 'session', 'id': index, **snapshot},
+                        fds=[session.connection.fileno()])
+                # The listening socket goes last: the candidate rebuilds its
+                # durable services from disk only after the old worker has
+                # quiesced, so every confirmed change is visible.
+                handoff_send(hc, {'h': 'listen'},
+                             fds=[server.socket.fileno()])
+                handoff_send(hc, {'h': 'done'})
+                ack, _fds = handoff_recv(hc)
+                if ack.get('h') != 'attached':
+                    raise RuntimeError('candidate did not attach')
+            finally:
+                hc.close()
+        finally:
+            listener.close()
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+
+class ParentWatchdog:
+    """Exit a worker once its supervisor parent is gone.
+
+    The launcher is the process the operator's test harness kills with
+    SIGKILL at teardown; a killed supervisor cannot run cleanup, so each worker
+    watches its parent PID in userspace and exits as soon as it is reparented.
+    A rolling switch replaces only the active sibling worker while the
+    supervisor stays alive, so the promoted candidate's watchdog is unaffected.
+    """
+
+    def __init__(self, interval=0.2):
+        self.parent_pid = os.getppid()
+        self.interval = interval
+        self._stop = Event()
+        Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self._stop.set()
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            if os.getppid() != self.parent_pid:
+                _roll_debug('parent supervisor gone; worker exiting',
+                           os.getpid(), 'original parent', self.parent_pid)
+                os._exit(0)
+
+
+def _roll_debug(*args):
+    path = os.environ.get('ROLLING_DEBUG_LOG')
+    if not path:
+        return
+    try:
+        with open(path, 'a', encoding='utf-8') as fh:
+            fh.write(f'{time.monotonic():.3f} pid={os.getpid()} '
+                     f'ppid={os.getppid()} '
+                     + ' '.join(str(a) for a in args) + '\n')
+    except OSError:
+        pass
+
+
+class WorkerRuntime:
+    """Process-wide rolling state for an active or candidate worker."""
+
+    def __init__(self, control_path, profile, archive, slots, seal_media):
+        self.control_path = Path(control_path)
+        self.runtime_dir = self.control_path.parent
+        self.profile = Path(profile)
+        self.archive = Path(archive) if archive is not None else None
+        self.slots = slots
+        self.seal_media = seal_media
+        self.takeover_handler = None
+        self.control = ControlLink(
+            control_path, on_notification=self._on_control)
+        self.control.runtime_dir = str(self.runtime_dir)
+
+    def _on_control(self, message):
+        if message.get('t') == 'takeover' and self.takeover_handler is not None:
+            self.takeover_handler(message)
+
+
+def candidate_takeover(runtime, message):
+    """Candidate side of a switch: adopt fds, reload state, serve."""
+    _roll_debug('takeover start', message)
+    path = message['handoff_path']
+    hc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    connected = False
+    for _ in range(100):
+        try:
+            hc.connect(path)
+            connected = True
+            break
+        except OSError:
+            time.sleep(0.05)
+    if not connected:
+        _roll_debug('takeover cannot connect handoff')
+        return
+    hc.settimeout(15)
+    snapshots = []
+    listen_fd = None
+    try:
+        while True:
+            meta, fds = handoff_recv(hc)
+            kind = meta.get('h')
+            _roll_debug('takeover frame', kind, 'fds', fds,
+                        'sessions_so_far', len(snapshots))
+            if kind == 'session':
+                snapshots.append((fds[0], meta))
+            elif kind == 'listen':
+                listen_fd = fds[0]
+            elif kind == 'done':
+                break
+        if listen_fd is None:
+            raise RuntimeError('handoff carried no listen socket')
+        _roll_debug('takeover building fresh services')
+        services = _build_services(
+            runtime.profile, runtime.archive, runtime.slots,
+            runtime.seal_media, cleanup_stale=True)
+        coordinator = WorkerCoordinator(runtime.control, os.getpid())
+        server = Gateway(runtime.profile, listen_fd=listen_fd,
+                        services=services, rolling=coordinator)
+        _roll_debug('takeover gateway adopted; sessions', len(snapshots))
+        for client_fd, snapshot in snapshots:
+            conn = socket.socket(fileno=client_fd)
+            handler = Session.__new__(Session)
+            handler.request = conn
+            handler.client_address = conn.getpeername()
+            handler.server = server
+            handler.setup()
+            handler.apply_handoff_snapshot(snapshot, decode_queue_item)
+            Thread(target=handler.handle, daemon=True).start()
+        handoff_send(hc, {'h': 'attached'})
+        _roll_debug('takeover attached sent')
+    finally:
+        hc.close()
+    runtime.control.send_raw({'t': 'became_active', 'pid': os.getpid()})
+    Thread(target=server.serve_forever,
+           kwargs={'poll_interval': 0.05}, daemon=True).start()
+    _roll_debug('takeover complete; serve thread started')
+
+
+def run_rolling_worker(args):
+    watchdog = ParentWatchdog()
+    if os.environ.get('ROLLING_DEBUG_LOG'):
+        try:
+            import faulthandler
+            _dbg_fh = open(os.environ['ROLLING_DEBUG_LOG'], 'a',
+                           encoding='utf-8')
+            faulthandler.enable(file=_dbg_fh)
+        except Exception:
+            pass
+    _roll_debug('worker entry', args.rolling_worker_mode,
+                'listen_fd', args.rolling_listen_fd,
+                'parent', watchdog.parent_pid)
+    runtime = WorkerRuntime(
+        args.rolling_control_sock, args.profile, args.archive,
+        args.archive_slots, args.seal_media)
+    if args.rolling_worker_mode == 'active':
+        coordinator = WorkerCoordinator(runtime.control, os.getpid())
+        server = Gateway(
+            args.profile, archive=args.archive,
+            archive_slots=args.archive_slots,
+            seal_media=args.seal_media,
+            listen_fd=args.rolling_listen_fd, rolling=coordinator)
+        runtime.control.send_raw(
+            {'t': 'hello', 'role': 'active', 'pid': os.getpid()})
+        server.serve_forever(poll_interval=0.05)
+    elif args.rolling_worker_mode == 'candidate':
+        # Open and recover the archive exactly as an active worker would, so
+        # readiness means the candidate can actually take over.  The standby
+        # core never serves requests and its maintenance cleanup is skipped.
+        _build_services(args.profile, args.archive, args.archive_slots,
+                       args.seal_media, cleanup_stale=False)
+        runtime.control.send_raw({'t': 'candidate_hello',
+                                  'pid': os.getpid()})
+        runtime.control.send_raw({'t': 'candidate_ready',
+                                  'pid': os.getpid()})
+        runtime.takeover_handler = lambda message: candidate_takeover(
+            runtime, message)
+        Event().wait()
+    else:
+        raise SystemExit('unknown rolling worker mode')
+
+
+class RollingSupervisor:
+    """Long-lived launcher: public port owner and worker process supervisor."""
+
+    def __init__(self, args):
+        self.args = args
+        self.runtime_dir = Path(tempfile.mkdtemp(prefix='rolling-gate-'))
+        self.control_path = self.runtime_dir / 'control.sock'
+        self.stop_event = Event()
+        self._lock = Lock()
+        self.active_proc = None
+        self.active_conn = None
+        self.candidates = {}
+        self._control_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._control_server.bind(str(self.control_path))
+        self._control_server.listen(16)
+        self.listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listen_sock.bind(('127.0.0.1', args.port))
+        self.listen_sock.listen(128)
+        self.port = self.listen_sock.getsockname()[1]
+        self._base_argv = self._worker_argv_base()
+
+    def _worker_argv_base(self):
+        argv = [sys.executable, '-B', str(Path(__file__).resolve()),
+                str(self.args.profile)]
+        if self.args.archive is not None:
+            argv += ['--archive', str(self.args.archive)]
+        if self.args.archive_slots is not None:
+            argv += ['--archive-slots', str(self.args.archive_slots)]
+        for media in self.args.seal_media or []:
+            argv += ['--seal-media', str(media)]
+        argv += ['--rolling-control-sock', str(self.control_path)]
+        return argv
+
+    def spawn_worker(self, mode, listen_fd=None):
+        argv = list(self._base_argv) + ['--rolling-worker-mode', mode]
+        pass_fds = ()
+        if listen_fd is not None:
+            argv += ['--rolling-listen-fd', str(listen_fd)]
+            pass_fds = (listen_fd,)
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            pass_fds=pass_fds)
+        Thread(target=self._drain_stderr, args=(proc,), daemon=True).start()
+        Thread(target=self._reap_worker, args=(proc,), daemon=True).start()
+        return proc
+
+    @staticmethod
+    def _drain_stderr(proc):
+        try:
+            for raw in proc.stderr:
+                try:
+                    sys.stderr.buffer.write(raw)
+                    sys.stderr.buffer.flush()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _reap_worker(self, proc):
+        rc = proc.wait()
+        _roll_debug('supervisor reaped worker pid', proc.pid, 'rc', rc)
+        with self._lock:
+            for candidate in self.candidates.values():
+                if candidate['proc'] is proc:
+                    candidate['ready'] = False
+                    candidate['ready_event'].set()
+
+    def serve(self):
+        print(self.port, flush=True)
+        Thread(target=self._accept_controls, daemon=True).start()
+        self.active_proc = self.spawn_worker(
+            'active', self.listen_sock.fileno())
+        signal.signal(signal.SIGTERM, self._on_signal)
+        signal.signal(signal.SIGINT, self._on_signal)
+        while not self.stop_event.wait(0.5):
+            pass
+        self._shutdown()
+
+    def _on_signal(self, _signum, _frame):
+        self.stop_event.set()
+
+    def _all_worker_procs(self):
+        with self._lock:
+            procs = [self.active_proc]
+            procs.extend(candidate['proc']
+                         for candidate in self.candidates.values())
+        return [proc for proc in procs if proc is not None]
+
+    def _shutdown(self):
+        for proc in self._all_worker_procs():
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        for proc in self._all_worker_procs():
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        shutil.rmtree(self.runtime_dir, ignore_errors=True)
+
+    def _accept_controls(self):
+        while not self.stop_event.is_set():
+            try:
+                conn, _address = self._control_server.accept()
+            except OSError:
+                return
+            Thread(target=self._control_reader, args=(conn,),
+                   daemon=True).start()
+
+    def _control_reader(self, conn):
+        stream = conn.makefile('rb')
+        try:
+            for raw in stream:
+                try:
+                    message = json.loads(raw)
+                except ValueError:
+                    continue
+                self._handle_control(conn, message)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _send_control(conn, message):
+        conn.sendall(
+            (json.dumps(message, separators=(',', ':')) + '\n').encode('utf-8'))
+
+    def _handle_control(self, conn, message):
+        kind = message.get('t')
+        if kind == 'hello' and message.get('role') == 'active':
+            with self._lock:
+                self.active_conn = conn
+            return
+        if kind in ('candidate_hello', 'candidate_ready'):
+            pid = message.get('pid')
+            with self._lock:
+                candidate = self.candidates.get(pid)
+                if candidate is None:
+                    candidate = {'proc': None, 'conn': conn, 'ready': False,
+                                 'ready_event': Event()}
+                    self.candidates[pid] = candidate
+                candidate['conn'] = conn
+                if kind == 'candidate_ready':
+                    candidate['ready'] = True
+                    candidate['ready_event'].set()
+            return
+        if kind == 'became_active':
+            with self._lock:
+                self.active_conn = conn
+                self.active_pid = message.get('pid')
+            return
+        mid = message.get('id')
+        if kind == 'prepare':
+            self._handle_prepare(conn, mid)
+        elif kind == 'candidate_check':
+            self._handle_candidate_check(conn, message, mid)
+        elif kind == 'relay_takeover':
+            self._handle_relay_takeover(conn, message, mid)
+
+    def _handle_prepare(self, conn, mid):
+        proc = self.spawn_worker('candidate')
+        candidate = {'proc': proc, 'conn': None, 'ready': False,
+                     'ready_event': Event()}
+        with self._lock:
+            self.candidates[proc.pid] = candidate
+        if not candidate['ready_event'].wait(30):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            self._send_control(conn, {'id': mid, 'ok': False})
+            return
+        if proc.poll() is not None or not candidate['ready']:
+            self._send_control(conn, {'id': mid, 'ok': False})
+            return
+        self._send_control(conn, {'id': mid, 'ok': True, 'pid': proc.pid})
+
+    def _handle_candidate_check(self, conn, message, mid):
+        pid = message.get('pid')
+        with self._lock:
+            candidate = self.candidates.get(pid)
+            proc = candidate['proc'] if candidate else None
+            ready = bool(candidate and candidate['ready'])
+        alive = proc is not None and proc.poll() is None
+        self._send_control(conn, {
+            'id': mid, 'alive': alive, 'ready': ready and alive})
+
+    def _handle_relay_takeover(self, conn, message, mid):
+        pid = message.get('candidate_pid')
+        with self._lock:
+            candidate = self.candidates.get(pid)
+            candidate_conn = candidate['conn'] if candidate else None
+        if candidate_conn is None:
+            self._send_control(conn, {'id': mid, 'ok': False})
+            return
+        try:
+            self._send_control(candidate_conn, {
+                't': 'takeover',
+                'handoff_path': message.get('handoff_path')})
+        except OSError:
+            self._send_control(conn, {'id': mid, 'ok': False})
+            return
+        self._send_control(conn, {'id': mid, 'ok': True})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', type=Path)
@@ -2239,6 +3090,16 @@ def main():
                         default=None, metavar='DIR',
                         help='redundant seal medium directory; pass four times '
                              '(a/b/c/d), the fourth is the spare')
+    parser.add_argument('--rolling-workers', action='store_true',
+                        help='enable online replacement of the active archive '
+                             'worker while keeping client connections')
+    parser.add_argument('--rolling-worker-mode',
+                        choices=('active', 'candidate'), default=None,
+                        help=argparse.SUPPRESS)
+    parser.add_argument('--rolling-control-sock', type=Path, default=None,
+                        help=argparse.SUPPRESS)
+    parser.add_argument('--rolling-listen-fd', type=int, default=None,
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.archive is None and args.archive_slots is not None:
         parser.error('--archive-slots requires --archive')
@@ -2252,6 +3113,19 @@ def main():
         parser.error('--seal-media directories must be distinct')
     if args.archive_slots is not None and not 1 <= args.archive_slots <= MAX_SLOTS:
         parser.error('--archive-slots must be 1–64')
+    if args.rolling_workers and args.archive is None:
+        parser.error('--rolling-workers requires --archive')
+    if args.rolling_worker_mode is not None:
+        if args.rolling_control_sock is None:
+            parser.error('rolling worker mode requires --rolling-control-sock')
+        # The supervisor passes seal media as path strings on the command
+        # line; argparse gives Path objects here, so normalize for Archive.
+        args.seal_media = seal_media
+        run_rolling_worker(args)
+        return
+    if args.rolling_workers:
+        RollingSupervisor(args).serve()
+        return
     with Gateway(args.profile, args.port,
                  archive=args.archive, archive_slots=args.archive_slots,
                  seal_media=seal_media) as server:
