@@ -36,6 +36,13 @@ _CORRECTION_META = 'meta.json'
 _CORRECTION_BATCHES_DIR = 'batches'
 _CORRECTION_REVIEWS_DIR = 'reviews'
 _ARCHIVE_VERSION = 1
+_MEDIA_VERSION = 1
+_MEDIA_STATE = 'media.json'
+_MEDIA_NAMES = ('a', 'b', 'c', 'd')
+_MEDIA_COUNT = 4
+_SHARD_MAGIC = b'MEDSHD1'
+_SHARD_HEADER = struct.Struct('<QQIIQQ')
+_SHARD_FIXED_SIZE = len(_SHARD_MAGIC) + _SHARD_HEADER.size
 _SLOT_MAGIC = b'SLOT1'
 _SEAL_MAGIC = b'SEAL1'
 _DELIVERY_MAGIC = b'DLV1'
@@ -60,10 +67,16 @@ class Archive:
     archives, so K=64 full-size slots use about 8 MiB plus metadata.
     """
 
-    def __init__(self, directory, slots=None):
+    def __init__(self, directory, slots=None, seal_media=None):
         if slots is not None and (
                 type(slots) is not int or not 1 <= slots <= MAX_SLOTS):
             raise ValueError('archive slots must be 1–64')
+        if seal_media is not None:
+            if (type(seal_media) is not list or len(seal_media) != _MEDIA_COUNT
+                    or any(type(item) is not str or not item
+                           for item in seal_media)
+                    or len(set(seal_media)) != _MEDIA_COUNT):
+                raise ValueError('seal media must be four distinct directories')
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.lock = Lock()
@@ -72,11 +85,16 @@ class Archive:
         self.samples = None
         self.seal_revision = None
         self.seal_samples = None
+        self.media = None
         self._remove_stale_temps()
         self._load_meta(slots)
         self.samples = [None] * self.slots
         self._load_slots()
-        self._load_seal()
+        if seal_media is not None:
+            self.media = SealMedia(self, seal_media)
+            self._load_seal_from_media()
+        else:
+            self._load_seal()
 
     # -- durable file helpers ------------------------------------------------
 
@@ -192,19 +210,62 @@ class Archive:
         self.seal_revision = revision
         self.seal_samples = payloads
 
+    def _load_seal_from_media(self):
+        # SealMedia recovery already probed the directories once; try to
+        # reconstruct the formal seal straight away.  A later sample request
+        # retries when a medium has since been reattached.
+        self.seal_revision = self.media.state['revision']
+        self.seal_samples = None
+        if self.seal_revision is not None:
+            try:
+                self.media.ensure_cached_locked()
+            except ValueError:
+                pass
+
     def _write_slot(self, index, revision, payload):
         raw = (_SLOT_MAGIC + struct.pack('<QI', revision, len(payload))
                + payload)
         self._write_atomic(self._slot_path(index).name, raw)
         self.samples[index] = (revision, payload)
 
-    def _write_seal(self, revision, payloads):
+    @staticmethod
+    def _encode_seal_blob(revision, payloads):
         chunks = [_SEAL_MAGIC, struct.pack('<QI', revision, len(payloads))]
         for payload in payloads:
             chunks.append(struct.pack('<I', len(payload)))
             chunks.append(payload)
-        raw = b''.join(chunks)
-        self._write_atomic('seal', raw)
+        return b''.join(chunks)
+
+    def _decode_seal_blob(self, raw):
+        head = len(_SEAL_MAGIC) + 12
+        if len(raw) < head or not raw.startswith(_SEAL_MAGIC):
+            return None
+        revision, count = struct.unpack_from('<QI', raw, len(_SEAL_MAGIC))
+        if revision < 1 or count != self.slots:
+            return None
+        offset = head
+        payloads = []
+        for _ in range(count):
+            if len(raw) < offset + 4:
+                return None
+            (size,) = struct.unpack_from('<I', raw, offset)
+            offset += 4
+            if not 1 <= size <= MAX_FRAME or len(raw) < offset + size:
+                return None
+            payloads.append(raw[offset:offset + size])
+            offset += size
+        if offset != len(raw):
+            return None
+        return revision, payloads
+
+    def _write_seal(self, revision, payloads):
+        raw = self._encode_seal_blob(revision, payloads)
+        if self.media is not None:
+            # Raises "media degraded" without touching the old seal when the
+            # active set cannot guarantee single-medium-offline durability.
+            self.media.write_seal_locked(revision, raw)
+        else:
+            self._write_atomic('seal', raw)
         self.seal_revision = revision
         self.seal_samples = [bytes(payload) for payload in payloads]
 
@@ -227,6 +288,14 @@ class Archive:
 
     def seal(self, revision):
         with self.lock:
+            # The single-medium-offline guarantee is checked first: when the
+            # active media cannot provide it every new seal request fails
+            # with "media degraded" and the existing seal stays untouched.
+            if self.media is not None:
+                self.media.probe_locked()
+                if not all(self.media.online[name]
+                           for name in self.media.state['active']):
+                    raise ValueError('media degraded')
             if self.seal_revision is not None:
                 if self.seal_revision == revision:
                     return {'sealed': revision}
@@ -251,6 +320,12 @@ class Archive:
         with self.lock:
             if self.seal_revision != revision:
                 raise ValueError('no such seal')
+            if self.media is not None:
+                # Re-probe the directories in case a medium came back since
+                # the last attempt and reconstruct the seal from any pair.
+                self.media.ensure_cached_locked()
+            if self.seal_samples is None:
+                raise ValueError('media degraded')
             payload = self.seal_samples[index]
             return len(payload), bytes(payload)
 
@@ -258,11 +333,17 @@ class Archive:
         with self.lock:
             if self.seal_revision != revision:
                 raise ValueError('no such seal')
-            try:
-                self._seal_path().unlink()
-                self._fsync_dir()
-            except FileNotFoundError:
-                pass
+            if self.media is None:
+                try:
+                    self._seal_path().unlink()
+                    self._fsync_dir()
+                except FileNotFoundError:
+                    pass
+            else:
+                # The new generation invalidates every shard of the released
+                # seal, including shards on media that are currently off-line
+                # and reattached later.
+                self.media.drop_seal_locked()
             self.seal_revision = None
             self.seal_samples = None
             if self.correction_store is not None:
@@ -270,6 +351,497 @@ class Archive:
                 # on it.  This runs while Archive.lock is held.
                 self.correction_store.abandon_locked()
             return {'dropped': revision}
+
+
+class SealMedia:
+    """Redundant seal storage spread over four named media directories.
+
+    A formal seal is encoded as three shards of which any two reconstruct the
+    whole archive: the blob is split into two equal data pieces and the third
+    shard is their XOR parity.  Three active media each hold one shard, so the
+    seal survives one medium being removed; the fourth medium is the spare.
+
+    ``prepare_media`` copies a freshly generated shard onto the spare without
+    changing the active set; ``retire_media`` swames an active medium for a
+    prepared spare and re-encodes onto the new three-medium set.  Every shard
+    carries a monotonic generation, so shards of a released seal that come
+    back with a reattached directory can never resurrect it.
+
+    Every method here is called while Archive.lock is held, which gives seal
+    publication, preparation, retirement and release a single linear order.
+    """
+
+    def __init__(self, archive, paths):
+        self.archive = archive
+        self.home = archive.dir
+        self.paths = {name: Path(value) for name, value in zip(
+            _MEDIA_NAMES, paths)}
+        self.state = None
+        self.online = {}
+        self._load_or_init()
+        self.probe_locked()
+        self._cleanup_locked()
+
+    # -- durable state -------------------------------------------------------
+
+    def _state_path(self):
+        return self.home / _MEDIA_STATE
+
+    def _write_state_locked(self):
+        value = {
+            'version': _MEDIA_VERSION,
+            'paths': {name: str(self.paths[name]) for name in _MEDIA_NAMES},
+            'gen': self.state['gen'],
+            'revision': self.state['revision'],
+            'active': list(self.state['active']),
+            'prepared': dict(self.state['prepared']),
+            'last_switch': self.state['last_switch'],
+        }
+        fd, temp = tempfile.mkstemp(prefix='.tmp-media-', dir=self.home)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(json.dumps(
+                    value, separators=(',', ':')).encode('utf-8'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, self._state_path())
+            self.archive._fsync_dir()
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    def _load_or_init(self):
+        path = self._state_path()
+        expected = {name: str(self.paths[name]) for name in _MEDIA_NAMES}
+        if path.exists():
+            try:
+                data = json.loads(path.read_bytes())
+                revision_ok = (data.get('revision') is None
+                               or (type(data.get('revision')) is int
+                                   and data['revision'] >= 1))
+                if (type(data) is not dict
+                        or data.get('version') != _MEDIA_VERSION
+                        or type(data.get('gen')) is not int
+                        or data['gen'] < 1
+                        or not revision_ok):
+                    raise ValueError('bad media state')
+                active = list(data['active'])
+                if (sorted(active) != active
+                        or len(active) != 3
+                        or any(name not in _MEDIA_NAMES for name in active)
+                        or len(set(active)) != 3):
+                    raise ValueError('bad media state')
+                prepared = data.get('prepared')
+                if type(prepared) is not dict or any(
+                        type(name) is not str or name not in _MEDIA_NAMES
+                        or type(index) is not int or not 0 <= index <= 2
+                        for name, index in prepared.items()):
+                    raise ValueError('bad media state')
+                saved_paths = data.get('paths')
+                # The four positional names identify the media; the whole
+                # archive (home plus the four media directories) may be moved
+                # together and reopened at new locations, so a path change is
+                # adopted and persisted rather than rejected.  A malformed
+                # saved mapping is still refused.
+                if (saved_paths is not None
+                        and (type(saved_paths) is not dict
+                             or set(saved_paths) != set(_MEDIA_NAMES)
+                             or any(type(value) is not str
+                                    for value in saved_paths.values()))):
+                    raise ValueError('bad media state')
+                last_switch = data.get('last_switch')
+                if last_switch is not None:
+                    if (type(last_switch) is not dict
+                            or set(last_switch) != {
+                                'retired', 'replacement', 'active',
+                                'revision'}
+                            or last_switch['retired'] not in _MEDIA_NAMES
+                            or last_switch['replacement'] not in _MEDIA_NAMES
+                            or type(last_switch['active']) is not list
+                            or sorted(last_switch['active']) != last_switch[
+                                'active']
+                            or type(last_switch['revision']) is not int):
+                        raise ValueError('bad media state')
+            except (OSError, ValueError, TypeError, KeyError,
+                    json.JSONDecodeError) as exc:
+                raise ValueError('invalid seal media state') from exc
+            self.state = {
+                'gen': data['gen'],
+                'revision': data['revision'],
+                'active': active,
+                'prepared': dict(prepared),
+                'last_switch': last_switch,
+            }
+            if saved_paths != expected:
+                # Re-home the recorded locations after a directory move.
+                self._write_state_locked()
+            return
+
+        # First configuration: create the four media directories once.  If a
+        # directory later disappears the gateway never recreates it.
+        for name in _MEDIA_NAMES:
+            self.paths[name].mkdir(parents=True, exist_ok=True)
+        self.state = {
+            'gen': 1,
+            'revision': None,
+            'active': ['a', 'b', 'c'],
+            'prepared': {},
+            'last_switch': None,
+        }
+        self._write_state_locked()
+
+    # -- medium presence and cleanup ----------------------------------------
+
+    def _probe_locked(self, name):
+        directory = self.paths[name]
+        probe = directory / '.tmp-probe'
+        try:
+            fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.write(fd, b'x')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.unlink(probe)
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            try:
+                os.unlink(probe)
+            except OSError:
+                pass
+            return False
+        return True
+
+    def probe_locked(self):
+        self.online = {name: self._probe_locked(name)
+                       for name in _MEDIA_NAMES}
+        return self.online
+
+    def _shard_path(self, name, gen):
+        return self.paths[name] / f'shard-{gen:020d}'
+
+    def _retainable_shards_locked(self):
+        """Map medium name -> shard index it is allowed to keep right now."""
+        retained = {}
+        for position, name in enumerate(self.state['active']):
+            retained[name] = position
+        for name, index in self.state['prepared'].items():
+            retained[name] = index
+        return retained
+
+    def _cleanup_locked(self):
+        # Every .tmp-* file (including a torn probe or replacement) and every
+        # shard that is neither an active shard nor a prepared spare shard is
+        # reclaimed so each attached medium stays at one shard.  Shard index
+        # labels are fixed coding positions, not positions in the current
+        # active list, so they are not re-checked here.
+        keep = self._retainable_shards_locked()
+        gen = self.state['gen']
+        current = f'shard-{gen:020d}'
+        for name in _MEDIA_NAMES:
+            directory = self.paths[name]
+            if not directory.is_dir():
+                continue
+            for entry in directory.iterdir():
+                try:
+                    if entry.name.startswith('.tmp-'):
+                        entry.unlink()
+                        continue
+                    if entry.name == current and name in keep:
+                        header = self._read_shard_locked(name)
+                        if (header is not None
+                                and header[0] == self.state['revision']):
+                            continue
+                    if entry.is_file():
+                        entry.unlink()
+                except OSError:
+                    pass
+
+    # -- 2-of-3 shard coding -------------------------------------------------
+
+    @staticmethod
+    def split_blob(blob):
+        half = (len(blob) + 1) // 2
+        first = blob[:half]
+        second = blob[half:]
+        if len(second) < len(first):
+            second = second + b'\x00' * (len(first) - len(second))
+        parity = bytes(a ^ b for a, b in zip(first, second))
+        return first, second, parity, half
+
+    @staticmethod
+    def _xor(left, right):
+        return bytes(a ^ b for a, b in zip(left, right))
+
+    def _write_shard_locked(self, name, gen, revision, index, length,
+                            shard_length, piece):
+        directory = self.paths[name]
+        raw = (_SHARD_MAGIC
+               + _SHARD_HEADER.pack(gen, revision, index, length,
+                                    shard_length, 0) + piece)
+        target = self._shard_path(name, gen)
+        fd, temp = tempfile.mkstemp(prefix='.tmp-shard-', dir=directory)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, target)
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
+
+    def _read_shard_locked(self, name):
+        try:
+            raw = self._shard_path(name, self.state['gen']).read_bytes()
+        except OSError:
+            return None
+        if len(raw) < _SHARD_FIXED_SIZE or not raw.startswith(_SHARD_MAGIC):
+            return None
+        gen, revision, index, length, shard_length, _reserved = (
+            _SHARD_HEADER.unpack_from(raw, len(_SHARD_MAGIC)))
+        piece = raw[_SHARD_FIXED_SIZE:]
+        if (gen != self.state['gen']
+                or revision != self.state['revision']
+                or not 0 <= index <= 2
+                or len(piece) != shard_length or shard_length < 1):
+            return None
+        return revision, gen, index, length, shard_length, piece
+
+    def _collect_pieces_locked(self):
+        pieces = {}
+        for name in _MEDIA_NAMES:
+            if not self.online.get(name):
+                continue
+            header = self._read_shard_locked(name)
+            if header is None:
+                continue
+            revision, _gen, index, length, shard_length, piece = header
+            pieces[index] = (piece, length, shard_length)
+        return pieces
+
+    def reconstruct_locked(self):
+        """Reconstruct the seal blob from any two current-generation shards."""
+        pieces = self._collect_pieces_locked()
+        if len(pieces) < 2:
+            raise ValueError('media degraded')
+        indices = sorted(pieces)[:2]
+        left, length, shard_length = pieces[indices[0]]
+        right, other_length, other_shard = pieces[indices[1]]
+        if (length != other_length or shard_length != other_shard
+                or len(left) != shard_length or len(right) != shard_length):
+            raise ValueError('media degraded')
+        i, j = indices
+        if i == 0 and j == 1:
+            first, second = left, right
+        elif i == 0 and j == 2:
+            first, second = left, self._xor(left, right)
+        elif i == 1 and j == 2:
+            second = left
+            first = self._xor(left, right)
+        else:  # pragma: no cover - indices come from a three-element range
+            raise ValueError('media degraded')
+        blob = first + second
+        if length < 0 or length > len(blob):
+            raise ValueError('media degraded')
+        return blob[:length]
+
+    def ensure_cached_locked(self):
+        if (self.archive.seal_samples is not None
+                and self.archive.seal_revision is not None):
+            return
+        self.probe_locked()
+        if self.state['revision'] is None:
+            raise ValueError('no such seal')
+        blob = self.reconstruct_locked()
+        decoded = self.archive._decode_seal_blob(blob)
+        if decoded is None or decoded[0] != self.state['revision']:
+            raise ValueError('media degraded')
+        self.archive.seal_revision = decoded[0]
+        self.archive.seal_samples = decoded[1]
+
+    # -- seal publication ----------------------------------------------------
+
+    def write_seal_locked(self, revision, blob):
+        # Durability means the seal still reads when any one active medium is
+        # removed afterwards, so every active medium must accept its shard now.
+        self.probe_locked()
+        if not all(self.online[name] for name in self.state['active']):
+            raise ValueError('media degraded')
+        first, second, parity, half = self.split_blob(blob)
+        shards = (first, second, parity)
+        gen = self.state['gen'] + 1
+        for index, name in enumerate(self.state['active']):
+            try:
+                self._write_shard_locked(
+                    name, gen, revision, index, len(blob),
+                    len(shards[index]), shards[index])
+            except OSError as exc:
+                raise ValueError('media degraded') from exc
+        # The home commit is the linearization point: nothing changes if a
+        # shard write above fails, and the new generation hides every shard
+        # of the previous seal.
+        self.state['gen'] = gen
+        self.state['revision'] = revision
+        self.state['prepared'] = {}
+        self.state['last_switch'] = None
+        self._write_state_locked()
+        self.online = {name: self._probe_locked(name)
+                       for name in _MEDIA_NAMES}
+        self._cleanup_locked()
+
+    def drop_seal_locked(self):
+        gen = self.state['gen'] + 1
+        self.state['gen'] = gen
+        self.state['revision'] = None
+        self.state['prepared'] = {}
+        self.state['last_switch'] = None
+        self._write_state_locked()
+        # Off-line media keep their stale bytes physically, but the bumped
+        # generation rejects them the moment the directory comes back.
+        self.probe_locked()
+        self._cleanup_locked()
+
+    # -- spare preparation and active-set replacement -----------------------
+
+    def prepare_locked(self, spare, replaced):
+        if (spare not in _MEDIA_NAMES or replaced not in _MEDIA_NAMES
+                or spare == replaced
+                or replaced not in self.state['active']
+                or spare in self.state['active']):
+            raise ValueError('invalid media')
+        if self.state['revision'] is None:
+            raise ValueError('no such seal')
+
+        index = self.state['active'].index(replaced)
+        prepared = self.state.get('prepared', {})
+        if prepared.get(spare) == index and self._probe_locked(spare):
+            header = self._read_shard_locked(spare)
+            if (header is not None and header[0] == self.state['revision']
+                    and header[2] == index):
+                return {'prepared': spare,
+                        'revision': self.state['revision']}
+
+        # The spare must be writable and the three active media must still
+        # contain any two current shards, including when one went off-line
+        # while this preparation was in flight.
+        self.probe_locked()
+        if not self.online[spare]:
+            raise ValueError('media degraded')
+        active_online = [name for name in self.state['active']
+                         if self.online[name]]
+        if len(active_online) < 2:
+            raise ValueError('media degraded')
+        blob = self.reconstruct_locked()
+        decoded = self.archive._decode_seal_blob(blob)
+        if decoded is None or decoded[0] != self.state['revision']:
+            raise ValueError('media degraded')
+        first, second, parity, _half = self.split_blob(blob)
+        piece = (first, second, parity)[index]
+        try:
+            self._write_shard_locked(
+                spare, self.state['gen'], self.state['revision'], index,
+                len(blob), len(piece), piece)
+        except OSError as exc:
+            raise ValueError('media degraded') from exc
+
+        self.state['prepared'] = {spare: index}
+        self._write_state_locked()
+        self.probe_locked()
+        self._cleanup_locked()
+        return {'prepared': spare, 'revision': self.state['revision']}
+
+    def retire_locked(self, retired, replacement):
+        # The most recent successful switch is retryable verbatim, even after
+        # the retired medium left the active set or after a restart; check it
+        # before the active/spare name validation.
+        last = self.state['last_switch']
+        if (last is not None and last['retired'] == retired
+                and last['replacement'] == replacement
+                and last['revision'] == self.state['revision']):
+            return {'retired': retired,
+                    'active': sorted(last['active'])}
+
+        if (retired not in _MEDIA_NAMES or replacement not in _MEDIA_NAMES
+                or retired == replacement
+                or retired not in self.state['active']
+                or replacement in self.state['active']):
+            raise ValueError('invalid media')
+
+        if self.state['revision'] is None:
+            raise ValueError('no such seal')
+        index = self.state['active'].index(retired)
+        if self.state['prepared'].get(replacement) != index:
+            raise ValueError('replacement stale')
+
+        self.probe_locked()
+        if not self.online[replacement]:
+            raise ValueError('replacement stale')
+        header = self._read_shard_locked(replacement)
+        if (header is None or header[0] != self.state['revision']
+                or header[2] != index):
+            raise ValueError('replacement stale')
+
+        candidate = sorted(name for name in self.state['active']
+                           if name != retired) + [replacement]
+        candidate.sort()
+        # The replacement must seal the same guarantee: every one of the
+        # three remaining media has to be reachable so any one of them can
+        # subsequently disappear.
+        if not all(self.online[name] for name in candidate):
+            raise ValueError('media degraded')
+        for name in candidate:
+            shard = self._read_shard_locked(name)
+            if shard is None or shard[0] != self.state['revision']:
+                raise ValueError('media degraded')
+
+        # Re-encode the seal onto the new three-medium set.  The surviving
+        # active media plus the prepared spare together hold a reconstructable
+        # pair; rebuild the whole blob and split it again so each member of
+        # the new set carries its correct logical shard.
+        blob = self.reconstruct_locked()
+        decoded = self.archive._decode_seal_blob(blob)
+        if decoded is None or decoded[0] != self.state['revision']:
+            raise ValueError('media degraded')
+        first, second, parity, _half = self.split_blob(blob)
+        shards = (first, second, parity)
+        gen = self.state['gen'] + 1
+        try:
+            for position, name in enumerate(candidate):
+                self._write_shard_locked(
+                    name, gen, self.state['revision'], position,
+                    len(blob), len(shards[position]), shards[position])
+        except OSError as exc:
+            raise ValueError('media degraded') from exc
+
+        self.state['gen'] = gen
+        self.state['active'] = candidate
+        self.state['prepared'] = {}
+        self.state['last_switch'] = {
+            'retired': retired,
+            'replacement': replacement,
+            'active': list(candidate),
+            'revision': self.state['revision'],
+        }
+        self._write_state_locked()
+        self.probe_locked()
+        self._cleanup_locked()
+        return {'retired': retired, 'active': list(candidate)}
 
 
 class WaitQueueFull(ValueError):
@@ -896,6 +1468,10 @@ class CorrectionStore:
             self._validate_begin(revision, base, offset, length)
             if (self.archive.seal_revision != base
                     or self.archive.seal_samples is None):
+                if self.archive.media is not None:
+                    self.archive.media.ensure_cached_locked()
+            if (self.archive.seal_revision != base
+                    or self.archive.seal_samples is None):
                 raise ValueError('no such seal')
             if revision <= base:
                 raise ValueError('invalid correction')
@@ -1135,6 +1711,11 @@ class CorrectionStore:
             if type(revision) is not int or not 1 <= revision <= MAX_CORRECTION_ID:
                 raise ValueError('invalid correction')
 
+            if (self.archive.seal_revision == revision
+                    and self.archive.seal_samples is None
+                    and self.archive.media is not None):
+                self.archive.media.ensure_cached_locked()
+
             # Publication is naturally retryable once the replacement seal is
             # the current formal archive revision.
             if (self.archive.seal_revision == revision
@@ -1168,10 +1749,11 @@ def _archive_limit(server):
 class Gateway(ThreadingTCPServer):
     daemon_threads = True
 
-    def __init__(self, path, port=0, hold=None, archive=None, archive_slots=None):
+    def __init__(self, path, port=0, hold=None, archive=None, archive_slots=None,
+                 seal_media=None):
         self.budget = Budget(path)
         self.hold = hold
-        self.archive = (Archive(archive, archive_slots)
+        self.archive = (Archive(archive, archive_slots, seal_media=seal_media)
                         if archive is not None else None)
         self.corrections = (
             CorrectionStore(self.archive)
@@ -1575,8 +2157,38 @@ class Session(StreamRequestHandler):
                 and type(request['drop_seal']) is int
                 and request['drop_seal'] >= 1):
             self.send(self._require_archive().drop_seal(request['drop_seal']))
+        elif (type(request) is dict
+                and set(request) == {'prepare_media', 'replace'}):
+            self._prepare_media(request)
+        elif (type(request) is dict
+                and set(request) == {'retire_media', 'replacement'}):
+            self._retire_media(request)
         else:
             raise ValueError('frame size must be 1–32768 or a status/reload request')
+
+    def _prepare_media(self, request):
+        archive = self._require_archive()
+        spare = request['prepare_media']
+        replaced = request['replace']
+        if type(spare) is not str or type(replaced) is not str:
+            raise ValueError('invalid media')
+        if archive.media is None:
+            raise ValueError('invalid media')
+        with archive.lock:
+            self.send(archive.media.prepare_locked(replaced=replaced,
+                                                   spare=spare))
+
+    def _retire_media(self, request):
+        archive = self._require_archive()
+        retired = request['retire_media']
+        replacement = request['replacement']
+        if type(retired) is not str or type(replacement) is not str:
+            raise ValueError('invalid media')
+        if archive.media is None:
+            raise ValueError('invalid media')
+        with archive.lock:
+            self.send(archive.media.retire_locked(
+                retired=retired, replacement=replacement))
 
     def _immediate_frame(self, store, size):
         try:
@@ -1623,13 +2235,26 @@ def main():
     parser.add_argument('--port', type=int, default=0)
     parser.add_argument('--archive', type=Path)
     parser.add_argument('--archive-slots', type=int)
+    parser.add_argument('--seal-media', type=Path, action='append',
+                        default=None, metavar='DIR',
+                        help='redundant seal medium directory; pass four times '
+                             '(a/b/c/d), the fourth is the spare')
     args = parser.parse_args()
     if args.archive is None and args.archive_slots is not None:
         parser.error('--archive-slots requires --archive')
+    if args.seal_media is not None and args.archive is None:
+        parser.error('--seal-media requires --archive')
+    if args.seal_media is not None and len(args.seal_media) != _MEDIA_COUNT:
+        parser.error('exactly four --seal-media directories are required')
+    seal_media = ([str(path) for path in args.seal_media]
+                  if args.seal_media is not None else None)
+    if seal_media is not None and len(set(seal_media)) != _MEDIA_COUNT:
+        parser.error('--seal-media directories must be distinct')
     if args.archive_slots is not None and not 1 <= args.archive_slots <= MAX_SLOTS:
         parser.error('--archive-slots must be 1–64')
     with Gateway(args.profile, args.port,
-                 archive=args.archive, archive_slots=args.archive_slots) as server:
+                 archive=args.archive, archive_slots=args.archive_slots,
+                 seal_media=seal_media) as server:
         print(server.server_address[1], flush=True)
         server.serve_forever()
 
