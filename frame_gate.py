@@ -1,9 +1,12 @@
 """Apply a reloadable byte budget to concurrent laboratory frame transfers."""
 import argparse
+import base64
 from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import secrets
+import shutil
 from queue import Queue
 from socketserver import StreamRequestHandler, ThreadingTCPServer
 import struct
@@ -19,6 +22,19 @@ MAX_CAPTURE_PENDING = 8 * MAX_FRAME
 MAX_ARCHIVE_BYTES = 12 * 1024 * 1024
 MAX_DELIVERIES = 8
 MAX_DELIVERY_ID = (1 << 63) - 1
+MAX_CORRECTION_BODY = 8192
+MAX_CORRECTION_ID = MAX_DELIVERY_ID
+MAX_CORRECTION_ITEMS = 64
+MAX_CORRECTION_PATCH = 32
+MAX_REFERENCE_LENGTH = 32
+MAX_CORRECTION_BATCHES = 128
+MAX_STAMP_LENGTH = 64
+MAX_QUEUED_BODY_BYTES = MAX_CAPTURE_PENDING + 8 * MAX_CORRECTION_BODY
+_CORRECTION_VERSION = 1
+_CORRECTION_DIR = 'correction'
+_CORRECTION_META = 'meta.json'
+_CORRECTION_BATCHES_DIR = 'batches'
+_CORRECTION_REVIEWS_DIR = 'reviews'
 _ARCHIVE_VERSION = 1
 _SLOT_MAGIC = b'SLOT1'
 _SEAL_MAGIC = b'SEAL1'
@@ -51,6 +67,7 @@ class Archive:
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.lock = Lock()
+        self.correction_store = None
         self.slots = 1 if slots is None else slots
         self.samples = None
         self.seal_revision = None
@@ -248,6 +265,10 @@ class Archive:
                 pass
             self.seal_revision = None
             self.seal_samples = None
+            if self.correction_store is not None:
+                # Dropping the only seal also abandons every candidate based
+                # on it.  This runs while Archive.lock is held.
+                self.correction_store.abandon_locked()
             return {'dropped': revision}
 
 
@@ -605,6 +626,545 @@ def _archive_limit(server):
     return server.archive.slots if server.archive is not None else 0
 
 
+class CorrectionBatch:
+    """One durably confirmed sparse correction batch."""
+
+    __slots__ = ('batch_id', 'body', 'rotations', 'sequence')
+
+    def __init__(self, batch_id, body, rotations, sequence):
+        self.batch_id = batch_id
+        self.body = body
+        self.rotations = rotations
+        self.sequence = sequence
+
+
+class CorrectionCandidate:
+    """A sparse overlay candidate attached to the current formal seal."""
+
+    __slots__ = (
+        'revision', 'base', 'offset', 'length', 'directory', 'samples',
+        'stamps', 'approved', 'approval_stamps', 'used_stamps',
+        'batches', 'next_sequence')
+
+    def __init__(self, revision, base, offset, length, directory, samples,
+                 stamps, used_stamps):
+        self.revision = revision
+        self.base = base
+        self.offset = offset
+        self.length = length
+        self.directory = directory
+        self.samples = samples
+        self.stamps = stamps
+        self.approved = [False] * len(stamps)
+        self.approval_stamps = [None] * len(stamps)
+        self.used_stamps = used_stamps
+        self.batches = {}
+        self.next_sequence = 1
+
+
+class CorrectionStore:
+    """Durable sparse corrections, per-slot review markers and publication.
+
+    Confirmed batches are individual atomically replaced JSON records.  The
+    request body is stored verbatim (base64-wrapped only inside JSON), so a
+    repeated B can be compared byte-for-byte.  Candidate bytes are reconstructed
+    by replaying those records after a forced restart.  Review approvals are
+    small atomic records and are valid only for the marker currently held by
+    their slot.
+    """
+
+    def __init__(self, archive):
+        self.archive = archive
+        self.directory = archive.dir / _CORRECTION_DIR
+        self.current = None
+        self._remove_stale_temps()
+        self._recover()
+
+    # -- durable file helpers ------------------------------------------------
+
+    def _fsync_directory(self, path):
+        try:
+            descriptor = os.open(path, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(descriptor)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+
+    def _write_json_atomic(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(
+            prefix='.tmp-', suffix='.json', dir=path.parent)
+        try:
+            with os.fdopen(descriptor, 'wb') as stream:
+                data = json.dumps(
+                    value, separators=(',', ':'), ensure_ascii=False).encode(
+                    'utf-8')
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            self._fsync_directory(path.parent)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+
+    def _remove_stale_temps(self):
+        if not self.directory.exists():
+            return
+        for path in self.directory.rglob('.tmp-*'):
+            try:
+                if path.is_file():
+                    path.unlink()
+            except OSError:
+                pass
+
+    def _delete_root_locked(self):
+        if self.directory.exists():
+            shutil.rmtree(self.directory)
+        self._fsync_directory(self.archive.dir)
+
+    def abandon_locked(self):
+        """Abandon the candidate when its base seal is dropped."""
+        self.current = None
+        self._delete_root_locked()
+
+    @staticmethod
+    def _fresh_stamp(used):
+        while True:
+            stamp = secrets.token_hex(24)
+            if stamp not in used:
+                used.add(stamp)
+                return stamp
+
+    @staticmethod
+    def _hex_bytes(value):
+        invalid = ValueError('invalid correction')
+        if type(value) is not str or not 1 <= len(value) <= 64 or len(value) % 2:
+            raise invalid
+        if any(character not in '0123456789abcdefABCDEF'
+               for character in value):
+            raise invalid
+        try:
+            raw = bytes.fromhex(value)
+        except ValueError as exc:
+            raise invalid from exc
+        if not 1 <= len(raw) <= MAX_CORRECTION_PATCH:
+            raise invalid
+        return raw
+
+    # -- recovery ------------------------------------------------------------
+
+    def _recover(self):
+        meta_path = self.directory / _CORRECTION_META
+        if not meta_path.is_file():
+            return
+        try:
+            meta = json.loads(meta_path.read_bytes())
+            if (type(meta) is not dict
+                    or meta.get('version') != _CORRECTION_VERSION
+                    or type(meta.get('t')) is not int
+                    or type(meta.get('base')) is not int
+                    or type(meta.get('offset')) is not int
+                    or type(meta.get('length')) is not int
+                    or type(meta.get('slots')) is not int
+                    or meta['slots'] != self.archive.slots
+                    or type(meta.get('stamps')) is not list
+                    or len(meta['stamps']) != self.archive.slots
+                    or any(type(stamp) is not str
+                           or not 1 <= len(stamp) <= MAX_STAMP_LENGTH
+                           for stamp in meta['stamps'])):
+                raise ValueError('bad correction metadata')
+            revision = meta['t']
+            base = meta['base']
+            stamps = list(meta['stamps'])
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            # An unfinished replacement or a foreign/partial directory is
+            # not a confirmed candidate.
+            try:
+                shutil.rmtree(self.directory)
+                self._fsync_directory(self.archive.dir)
+            except OSError:
+                pass
+            return
+
+        # A publish replaces the formal seal before the small candidate
+        # directory is removed.  A kill in that tiny window is reconciled by
+        # treating the now-formal revision as the completed publication.
+        if self.archive.seal_revision == revision:
+            try:
+                shutil.rmtree(self.directory)
+                self._fsync_directory(self.archive.dir)
+            except OSError:
+                pass
+            return
+
+        if (self.archive.seal_revision != base
+                or self.archive.seal_samples is None):
+            try:
+                shutil.rmtree(self.directory)
+                self._fsync_directory(self.archive.dir)
+            except OSError:
+                pass
+            return
+
+        candidate = CorrectionCandidate(
+            revision, base, meta['offset'], meta['length'], self.directory,
+            [bytearray(payload) for payload in self.archive.seal_samples],
+            stamps, [{stamp} for stamp in stamps])
+        candidate.next_sequence = max(1, type(meta.get('next_sequence')) is int
+                                      and meta['next_sequence'] or 1)
+
+        batch_directory = self.directory / _CORRECTION_BATCHES_DIR
+        if batch_directory.is_dir():
+            batch_paths = []
+            for path in batch_directory.glob('batch-*.json'):
+                try:
+                    sequence = int(path.name[len('batch-'):-len('.json')])
+                except ValueError:
+                    continue
+                batch_paths.append((sequence, path))
+            for sequence, path in sorted(batch_paths, key=lambda item: item[0]):
+                record = json.loads(path.read_bytes())
+                if (type(record) is not dict
+                        or record.get('version') != _CORRECTION_VERSION
+                        or type(record.get('b')) is not int
+                        or type(record.get('body_b64')) is not str):
+                    raise ValueError('bad correction batch record')
+                body = base64.b64decode(record['body_b64'], validate=True)
+                parsed = self._parse_body(body, candidate.samples,
+                                          check_old=True)
+                rotations = {}
+                raw_rotations = record.get('rotations')
+                if type(raw_rotations) is dict:
+                    for slot_text, stamp in raw_rotations.items():
+                        slot_index = int(slot_text) - 1
+                        if (0 <= slot_index < self.archive.slots
+                                and type(stamp) is str
+                                and 1 <= len(stamp) <= MAX_STAMP_LENGTH):
+                            rotations[slot_index] = stamp
+                candidate.batches[record['b']] = CorrectionBatch(
+                    record['b'], body, rotations, sequence)
+                candidate.next_sequence = max(candidate.next_sequence,
+                                              sequence + 1)
+                for slot_index, start, _old, new in parsed:
+                    candidate.samples[slot_index][
+                        start:start + len(new)] = new
+                for slot_index, stamp in rotations.items():
+                    candidate.stamps[slot_index] = stamp
+                    candidate.approved[slot_index] = False
+                    candidate.approval_stamps[slot_index] = None
+                    candidate.used_stamps[slot_index].add(stamp)
+
+        review_directory = self.directory / _CORRECTION_REVIEWS_DIR
+        if review_directory.is_dir():
+            for path in review_directory.glob('slot-*.json'):
+                try:
+                    review = json.loads(path.read_bytes())
+                    slot = review['slot']
+                    stamp = review['stamp']
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                if (type(slot) is int and 1 <= slot <= self.archive.slots
+                        and type(stamp) is str
+                        and stamp == candidate.stamps[slot - 1]):
+                    candidate.approved[slot - 1] = True
+                    candidate.approval_stamps[slot - 1] = stamp
+
+        self.current = candidate
+
+    # -- protocol operations -------------------------------------------------
+
+    @staticmethod
+    def _validate_begin(revision, base, offset, length):
+        if not all(type(value) is int
+                   for value in (revision, base, offset, length)):
+            raise ValueError('invalid correction')
+        if not 1 <= revision <= MAX_CORRECTION_ID:
+            raise ValueError('invalid correction')
+        if offset < 0 or not 1 <= length <= MAX_REFERENCE_LENGTH:
+            raise ValueError('invalid correction')
+
+    def begin(self, revision, base, offset, length):
+        with self.archive.lock:
+            self._validate_begin(revision, base, offset, length)
+            if (self.archive.seal_revision != base
+                    or self.archive.seal_samples is None):
+                raise ValueError('no such seal')
+            if revision <= base:
+                raise ValueError('invalid correction')
+
+            # The small common interval must be addressable in every slot,
+            # even when slots have different sample lengths.
+            shortest = min(len(payload)
+                           for payload in self.archive.seal_samples)
+            if offset + length > shortest:
+                raise ValueError('invalid correction')
+
+            if self.current is not None:
+                raise ValueError('correction busy')
+
+            if self.directory.exists():
+                shutil.rmtree(self.directory)
+            batches_dir = self.directory / _CORRECTION_BATCHES_DIR
+            reviews_dir = self.directory / _CORRECTION_REVIEWS_DIR
+            batches_dir.mkdir(parents=True, exist_ok=True)
+            reviews_dir.mkdir(parents=True, exist_ok=True)
+            self._fsync_directory(self.archive.dir)
+
+            stamps = []
+            used_stamps = []
+            for _ in range(self.archive.slots):
+                used = set()
+                stamps.append(self._fresh_stamp(used))
+                used_stamps.append(used)
+
+            meta = {
+                'version': _CORRECTION_VERSION,
+                't': revision,
+                'base': base,
+                'offset': offset,
+                'length': length,
+                'slots': self.archive.slots,
+                'stamps': stamps,
+                'next_sequence': 1,
+            }
+            self._write_json_atomic(self.directory / _CORRECTION_META, meta)
+            self.current = CorrectionCandidate(
+                revision, base, offset, length, self.directory,
+                [bytearray(payload) for payload in self.archive.seal_samples],
+                stamps, used_stamps)
+            return {'correction': revision}
+
+    def _parse_body(self, body, samples, check_old):
+        invalid = ValueError('invalid correction')
+        if type(body) is not bytes or not 1 <= len(body) <= MAX_CORRECTION_BODY:
+            raise invalid
+        try:
+            text = body.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise invalid from exc
+        try:
+            records = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise invalid from exc
+
+        if type(records) is not list or not 1 <= len(records) <= MAX_CORRECTION_ITEMS:
+            raise invalid
+
+        parsed = []
+        intervals = [[] for _ in samples]
+        for record in records:
+            if type(record) is not list or len(record) != 4:
+                raise invalid
+            slot, offset, old_hex, new_hex = record
+            if type(slot) is not int or type(offset) is not int:
+                raise invalid
+            if not 1 <= slot <= len(samples) or offset < 0:
+                raise invalid
+            old_bytes = self._hex_bytes(old_hex)
+            new_bytes = self._hex_bytes(new_hex)
+            if len(old_bytes) != len(new_bytes):
+                raise invalid
+
+            start = offset
+            end = start + len(old_bytes)
+            sample = samples[slot - 1]
+            if end > len(sample):
+                raise invalid
+
+            for previous_start, previous_end in intervals[slot - 1]:
+                if start < previous_end and previous_start < end:
+                    raise invalid
+            intervals[slot - 1].append((start, end))
+
+            if check_old and bytes(sample[start:end]) != old_bytes:
+                raise ValueError('stale correction')
+            parsed.append((slot - 1, start, old_bytes, new_bytes))
+        return parsed
+
+    @staticmethod
+    def _check_old_bytes(candidate, parsed):
+        for slot_index, start, old_bytes, _new_bytes in parsed:
+            current = candidate.samples[slot_index]
+            if bytes(current[start:start + len(old_bytes)]) != old_bytes:
+                raise ValueError('stale correction')
+
+    def _rotations_for(self, candidate, parsed):
+        rotations = {}
+        reference_end = candidate.offset + candidate.length
+        for slot_index, start, old_bytes, new_bytes in parsed:
+            if slot_index in rotations:
+                continue
+            for byte_offset, (old_byte, new_byte) in enumerate(
+                    zip(old_bytes, new_bytes)):
+                position = start + byte_offset
+                if (candidate.offset <= position < reference_end
+                        and old_byte != new_byte):
+                    rotations[slot_index] = self._fresh_stamp(
+                        candidate.used_stamps[slot_index])
+                    break
+        return rotations
+
+    def submit_batch(self, batch_id, revision, body):
+        with self.archive.lock:
+            if (type(batch_id) is not int
+                    or not 1 <= batch_id <= MAX_CORRECTION_ID
+                    or type(revision) is not int
+                    or not 1 <= revision <= MAX_CORRECTION_ID):
+                raise ValueError('invalid correction')
+
+            candidate = self.current
+            if candidate is None or candidate.revision != revision:
+                raise ValueError('no such correction')
+
+            previous = candidate.batches.get(batch_id)
+            if previous is not None:
+                # Idempotent replay wins over all later validation and quota.
+                if previous.body == body:
+                    return {'corrected': batch_id}
+                raise ValueError('correction conflict')
+
+            # Structural/body validation is atomic; no candidate state is
+            # touched until every record has been accepted.
+            parsed = self._parse_body(body, candidate.samples, check_old=False)
+
+            if len(candidate.batches) >= MAX_CORRECTION_BATCHES:
+                raise ValueError('correction full')
+
+            self._check_old_bytes(candidate, parsed)
+            rotations = self._rotations_for(candidate, parsed)
+
+            sequence = candidate.next_sequence
+            record = {
+                'version': _CORRECTION_VERSION,
+                'seq': sequence,
+                'b': batch_id,
+                'body_b64': base64.b64encode(body).decode('ascii'),
+                'rotations': {
+                    str(slot_index + 1): stamp
+                    for slot_index, stamp in rotations.items()
+                },
+            }
+            batch_path = (
+                candidate.directory / _CORRECTION_BATCHES_DIR
+                / f'batch-{sequence:012d}.json')
+            self._write_json_atomic(batch_path, record)
+
+            # The batch record and its fsync are durable before memory and
+            # confirmation change.
+            for slot_index, start, _old, new_bytes in parsed:
+                candidate.samples[slot_index][
+                    start:start + len(new_bytes)] = new_bytes
+
+            candidate.batches[batch_id] = CorrectionBatch(
+                batch_id, body, rotations, sequence)
+            candidate.next_sequence = sequence + 1
+            for slot_index, stamp in rotations.items():
+                candidate.stamps[slot_index] = stamp
+                candidate.approved[slot_index] = False
+                candidate.approval_stamps[slot_index] = None
+                candidate.used_stamps[slot_index].add(stamp)
+
+            return {'corrected': batch_id}
+
+    def review(self, slot, revision):
+        with self.archive.lock:
+            if type(revision) is not int or not 1 <= revision <= MAX_CORRECTION_ID:
+                raise ValueError('invalid correction')
+            candidate = self.current
+            if candidate is None or candidate.revision != revision:
+                raise ValueError('no such correction')
+            if type(slot) is not int or not 1 <= slot <= self.archive.slots:
+                raise ValueError('invalid correction')
+
+            slot_index = slot - 1
+            header = {
+                'revision': revision,
+                'size': len(candidate.samples[slot_index]),
+                'stamp': candidate.stamps[slot_index],
+            }
+            payload = bytes(candidate.samples[slot_index])
+            return header, payload
+
+    def approve(self, slot, revision, stamp):
+        with self.archive.lock:
+            if (type(slot) is not int
+                    or not 1 <= slot <= self.archive.slots
+                    or type(revision) is not int
+                    or not 1 <= revision <= MAX_CORRECTION_ID
+                    or type(stamp) is not str
+                    or not 1 <= len(stamp) <= MAX_STAMP_LENGTH):
+                raise ValueError('invalid correction')
+            try:
+                stamp.encode('ascii')
+            except UnicodeEncodeError as exc:
+                raise ValueError('invalid correction') from exc
+
+            candidate = self.current
+            if candidate is None or candidate.revision != revision:
+                raise ValueError('no such correction')
+
+            slot_index = slot - 1
+            current_stamp = candidate.stamps[slot_index]
+            if stamp != current_stamp:
+                raise ValueError('stale review')
+
+            if not candidate.approved[slot_index]:
+                review_path = (
+                    candidate.directory / _CORRECTION_REVIEWS_DIR
+                    / f'slot-{slot:02d}.json')
+                self._write_json_atomic(review_path, {
+                    'version': _CORRECTION_VERSION,
+                    'slot': slot,
+                    'stamp': stamp,
+                })
+                candidate.approved[slot_index] = True
+                candidate.approval_stamps[slot_index] = stamp
+
+            return {'approved': slot}
+
+    def publish(self, revision):
+        with self.archive.lock:
+            if type(revision) is not int or not 1 <= revision <= MAX_CORRECTION_ID:
+                raise ValueError('invalid correction')
+
+            # Publication is naturally retryable once the replacement seal is
+            # the current formal archive revision.
+            if (self.archive.seal_revision == revision
+                    and self.archive.seal_samples is not None):
+                if (self.current is not None
+                        and self.current.revision == revision):
+                    self._delete_root_locked()
+                    self.current = None
+                return {'sealed': revision}
+
+            candidate = self.current
+            if candidate is None or candidate.revision != revision:
+                raise ValueError('no such correction')
+            if not all(candidate.approved):
+                raise ValueError('review incomplete')
+
+            payloads = [bytes(sample) for sample in candidate.samples]
+            # Archive._write_seal is private but assumes the caller already
+            # holds Archive.lock, which this method does through the shared
+            # lock object.
+            self.archive._write_seal(revision, payloads)
+            self._delete_root_locked()
+            self.current = None
+            return {'sealed': revision}
+
+
+def _archive_limit(server):
+    return server.archive.slots if server.archive is not None else 0
+
+
 class Gateway(ThreadingTCPServer):
     daemon_threads = True
 
@@ -613,6 +1173,11 @@ class Gateway(ThreadingTCPServer):
         self.hold = hold
         self.archive = (Archive(archive, archive_slots)
                         if archive is not None else None)
+        self.corrections = (
+            CorrectionStore(self.archive)
+            if self.archive is not None else None)
+        if self.archive is not None:
+            self.archive.correction_store = self.corrections
         self.deliveries = (
             DeliveryManager(self.archive, self.budget)
             if self.archive is not None else None)
@@ -649,7 +1214,7 @@ class Session(StreamRequestHandler):
         self._commands = Queue()
         self._guard = Lock()
         self._pipeline_bytes = 0
-        self._queued_capture_bytes = 0
+        self._queued_body_bytes = 0
         self._active_wait = None
         self._write_closed = False
 
@@ -694,6 +1259,14 @@ class Session(StreamRequestHandler):
                     return
                 if not self._enqueue(('capture', (request, body), len(raw))):
                     return
+            elif self._correction_header(request) is not None:
+                body = self._read_correction_body(request['size'])
+                if body is None:
+                    # A truncated correction body closes the connection; no
+                    # candidate batch can have been committed.
+                    return
+                if not self._enqueue(('correction', (request, body), len(raw))):
+                    return
             elif not self._enqueue(('request', request, len(raw))):
                 return
 
@@ -705,6 +1278,17 @@ class Session(StreamRequestHandler):
                 and set(request) == {'capture', 'revision', 'size'}
                 and type(request['size']) is int
                 and 1 <= request['size'] <= MAX_FRAME):
+            return request
+        return None
+
+    def _correction_header(self, request):
+        # Consume the framed correction body for any structurally exact
+        # header with a non-negative integer size.  Semantic range checks are
+        # performed after the complete body has been read.
+        if (type(request) is dict
+                and set(request) == {'correct', 'revision', 'size'}
+                and type(request['size']) is int
+                and request['size'] >= 0):
             return request
         return None
 
@@ -722,21 +1306,42 @@ class Session(StreamRequestHandler):
             remaining -= len(chunk)
         return b''.join(chunks)
 
+    def _read_discard_body(self, size):
+        remaining = size
+        while remaining:
+            try:
+                chunk = self.rfile.read(min(remaining, 65536))
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            remaining -= len(chunk)
+        return b''
+
+    def _read_correction_body(self, size):
+        if size <= MAX_CORRECTION_BODY:
+            return self._read_body(size)
+        # A declared body above the protocol maximum is invalid.  Drain exactly
+        # those bytes in bounded chunks so the connection remains aligned and
+        # the handler can still return "invalid correction".
+        return self._read_discard_body(size)
+
     def _enqueue(self, item):
         with self._guard:
             if self._write_closed:
                 return False
             line_bytes = item[2]
-            capture_bytes = len(item[1][1]) if item[0] == 'capture' else 0
+            body_bytes = 0
+            if item[0] in ('capture', 'correction'):
+                body_bytes = len(item[1][1])
             if self._pipeline_bytes + line_bytes > MAX_PIPELINE:
                 self._write_closed = True
                 return False
-            if (self._queued_capture_bytes + capture_bytes
-                    > MAX_CAPTURE_PENDING):
+            if self._queued_body_bytes + body_bytes > MAX_QUEUED_BODY_BYTES:
                 self._write_closed = True
                 return False
             self._pipeline_bytes += line_bytes
-            self._queued_capture_bytes += capture_bytes
+            self._queued_body_bytes += body_bytes
         self._commands.put(item)
         return True
 
@@ -746,10 +1351,10 @@ class Session(StreamRequestHandler):
             if item is _EOF:
                 return
             kind, payload, size = item
-            capture_bytes = len(payload[1]) if kind == 'capture' else 0
+            body_bytes = len(payload[1]) if kind in ('capture', 'correction') else 0
             with self._guard:
                 self._pipeline_bytes -= size
-                self._queued_capture_bytes -= capture_bytes
+                self._queued_body_bytes -= body_bytes
                 closed = self._write_closed
             if closed:
                 # Write side is gone: discard every command not yet processed.
@@ -763,6 +1368,8 @@ class Session(StreamRequestHandler):
             try:
                 if kind == 'capture':
                     self._handle_capture(*payload)
+                elif kind == 'correction':
+                    self._handle_correction(*payload)
                 else:
                     self._dispatch(payload)
             except WaitCancelled:
@@ -821,6 +1428,41 @@ class Session(StreamRequestHandler):
         manager = self._delivery_manager()
         self.send(manager.acknowledge(
             request['ack_delivery'], request['offset']))
+
+    def _correction_store(self):
+        self._require_archive()
+        store = self.server.corrections
+        if store is None:
+            raise ValueError('archive not configured')
+        return store
+
+    def _handle_correction(self, request, body):
+        store = self._correction_store()
+        batch_id = request['correct']
+        revision = request['revision']
+        if (type(batch_id) is not int
+                or not 1 <= batch_id <= MAX_CORRECTION_ID
+                or type(revision) is not int
+                or not 1 <= revision <= MAX_CORRECTION_ID):
+            raise ValueError('invalid correction')
+        self.send(store.submit_batch(batch_id, revision, body))
+
+    def _review_correction(self, request):
+        store = self._correction_store()
+        header, payload = store.review(
+            request['review_sample'], request['revision'])
+        self.send(header)
+        self.wfile.write(payload)
+        self.wfile.flush()
+
+    def _approve_correction(self, request):
+        store = self._correction_store()
+        self.send(store.approve(
+            request['approve'], request['revision'], request['stamp']))
+
+    def _publish_correction(self, request):
+        store = self._correction_store()
+        self.send(store.publish(request['publish_correction']))
 
     def _dispatch(self, request):
         store = self.server.budget
@@ -906,6 +1548,28 @@ class Session(StreamRequestHandler):
                 and 1 <= request['ack_delivery'] <= MAX_DELIVERY_ID
                 and type(request['offset']) is int):
             self._ack_delivery(request)
+        elif (type(request) is dict
+                and set(request) == {
+                    'begin_correction', 'base', 'offset', 'length'}):
+            store = self._correction_store()
+            self.send(store.begin(
+                request['begin_correction'], request['base'],
+                request['offset'], request['length']))
+        elif (type(request) is dict
+                and set(request) == {'review_sample', 'revision'}):
+            self._review_correction(request)
+        elif (type(request) is dict
+                and set(request) == {'approve', 'revision', 'stamp'}):
+            self._approve_correction(request)
+        elif (type(request) is dict
+                and set(request) == {'publish_correction'}):
+            self._publish_correction(request)
+        elif (type(request) is dict
+                and any(key in request for key in (
+                    'begin_correction', 'review_sample', 'approve',
+                    'publish_correction', 'correct'))):
+            # Malformed correction envelopes or unknown correction shapes.
+            raise ValueError('invalid correction')
         elif (type(request) is dict and 'drop_seal' in request
                 and set(request) == {'drop_seal'}
                 and type(request['drop_seal']) is int
